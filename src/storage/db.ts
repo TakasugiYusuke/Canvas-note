@@ -7,6 +7,8 @@ import {
   type NotebookCover,
   type NotebookMode,
   type NotebookSummary,
+  type PageOrientation,
+  type PageSizePreset,
 } from '../types/note';
 
 /** 画像・PDFページなどのバイナリ実体レコード */
@@ -88,6 +90,8 @@ export async function createNotebook(options?: {
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
   cover?: NotebookCover;
+  pageSizePreset?: PageSizePreset;
+  pageOrientation?: PageOrientation;
 }): Promise<Notebook> {
   const notebook = createEmptyNotebook(options);
   await db.notebooks.put(notebook);

@@ -1,12 +1,13 @@
 import { getPenDefinition } from '../pens/registry';
-import type {
-  Asset,
-  BBox,
-  BackgroundSettings,
-  BackgroundTheme,
-  CameraState,
-  Page,
-  Stroke,
+import {
+  resolvePageBackground,
+  type Asset,
+  type BBox,
+  type BackgroundSettings,
+  type BackgroundTheme,
+  type CameraState,
+  type Page,
+  type Stroke,
 } from '../types/note';
 import { getThemeTokens } from '../ui/theme';
 import { bboxIntersects, getViewportWorldBounds, type Point2D } from './camera';
@@ -178,7 +179,8 @@ export class CanvasRenderer {
     camera: CameraState,
   ): void {
     const ctx = this.staticCtx;
-    const tokens = getThemeTokens(background.theme);
+    const effectiveBackground = resolvePageBackground(background, page);
+    const tokens = getThemeTokens(effectiveBackground.theme);
     const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
 
     ctx.save();
@@ -215,12 +217,12 @@ export class CanvasRenderer {
 
       this.drawWorldPattern(
         ctx,
-        background,
+        effectiveBackground,
         camera,
         { minX: 0, minY: 0, maxX: page.width, maxY: page.height },
       );
     } else {
-      this.drawWorldPattern(ctx, background, camera, viewBounds);
+      this.drawWorldPattern(ctx, effectiveBackground, camera, viewBounds);
     }
 
     // 配置アセット描画

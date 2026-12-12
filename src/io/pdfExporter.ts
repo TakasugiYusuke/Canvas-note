@@ -1,12 +1,13 @@
 import { LineCapStyle, PDFDocument, rgb, type PDFImage, type PDFPage } from 'pdf-lib';
-import type {
-  Asset,
-  BBox,
-  BackgroundSettings,
-  BackgroundTheme,
-  Notebook,
-  Page,
-  Stroke,
+import {
+  resolvePageBackground,
+  type Asset,
+  type BBox,
+  type BackgroundSettings,
+  type BackgroundTheme,
+  type Notebook,
+  type Page,
+  type Stroke,
 } from '../types/note';
 import { getThemeTokens, resolveInkColor } from '../ui/theme';
 
@@ -17,11 +18,13 @@ import { getThemeTokens, resolveInkColor } from '../ui/theme';
  */
 export type PdfExportMode = 'print-white' | 'as-is';
 
-export type PdfPageScope = 'current' | 'all';
+export type PdfPageScope = 'current' | 'all' | 'selected';
 
 export interface PdfExportOptions {
   mode: PdfExportMode;
   scope: PdfPageScope;
+  /** scope === 'selected' 時に出力するページID配列 */
+  pageIds?: string[];
   /** 1枚PDFの外周余白（Task 5 決定 3: A — 40px） */
   margin?: number;
 }
@@ -272,12 +275,20 @@ export async function generateVectorPdf(
   pdfDoc.setProducer('CanvasNote Vector PDF Exporter');
 
   const margin = options.margin ?? DEFAULT_MARGIN_PX;
-  const targetPages =
-    options.scope === 'all'
-      ? notebook.pages
-      : [
-          notebook.pages.find((p) => p.id === notebook.activePageId) ?? notebook.pages[0],
-        ];
+  let targetPages: Page[];
+  if (options.scope === 'selected' && options.pageIds && options.pageIds.length > 0) {
+    const idSet = new Set(options.pageIds);
+    targetPages = notebook.pages.filter((p) => idSet.has(p.id));
+    if (targetPages.length === 0) {
+      targetPages = [notebook.pages[0]];
+    }
+  } else if (options.scope === 'all') {
+    targetPages = notebook.pages;
+  } else {
+    targetPages = [
+      notebook.pages.find((p) => p.id === notebook.activePageId) ?? notebook.pages[0],
+    ];
+  }
 
   // print-white 時は白テーマ扱いで黒インクをそのまま黒出力
   const effectiveTheme: BackgroundTheme =
@@ -322,9 +333,10 @@ export async function generateVectorPdf(
       color: cssColorToPdfRgb(tokens.canvasBg),
     });
 
-    // 2. 見たまま出力時は背景パターン（方眼/ドット/罫線）もベクター描画
+    // 2. 見たまま出力時は背景パターン（方眼/ドット/罫線・ページ別上書き含む）もベクター描画
     if (options.mode === 'as-is') {
-      drawVectorPattern(pdfPage, notebook.background, offsetX, offsetY, pdfW, pdfH);
+      const pageBg = resolvePageBackground(notebook.background, page);
+      drawVectorPattern(pdfPage, pageBg, offsetX, offsetY, pdfW, pdfH);
     }
 
     // 3. 配置済みアセット（画像・PDF展開ページ）を高画質埋め込み

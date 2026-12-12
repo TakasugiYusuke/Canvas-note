@@ -7,7 +7,7 @@ import {
 } from '../engine/camera';
 import { CanvasInputController } from '../engine/input';
 import { CanvasRenderer, type LiveOverlay } from '../engine/renderer';
-import { importMediaFile } from '../io/importer';
+import { importMediaFile, importPdfAsPages } from '../io/importer';
 import {
   buildPdfFileName,
   exportAndSaveVectorPdf,
@@ -33,6 +33,8 @@ import {
   createDefaultCover,
   createEmptyPage,
   generateId,
+  getPageDimensions,
+  PAGE_SIZE_PRESETS,
   type BBox,
   type BackgroundPattern,
   type BackgroundTheme,
@@ -41,8 +43,11 @@ import {
   type CoverPattern,
   type Notebook,
   type Page,
+  type PageOrientation,
+  type PageSizePreset,
   type Stroke,
 } from '../types/note';
+import { PagesModal } from './pagesModal';
 import { applyThemeVars, getThemeTokens, resolveInkColor } from './theme';
 
 export interface CanvasViewCallbacks {
@@ -171,45 +176,6 @@ function loadSavedMultiTap(): boolean {
   return true;
 }
 
-/** ページサムネイル用のミニSVG生成 */
-function buildPageMiniSvg(page: Page, theme: BackgroundTheme): string {
-  if (page.strokes.length === 0) return '';
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  const strokes = page.strokes.slice(0, 60);
-  for (const s of strokes) {
-    if (s.bbox.minX < minX) minX = s.bbox.minX;
-    if (s.bbox.minY < minY) minY = s.bbox.minY;
-    if (s.bbox.maxX > maxX) maxX = s.bbox.maxX;
-    if (s.bbox.maxY > maxY) maxY = s.bbox.maxY;
-  }
-  if (!Number.isFinite(minX)) return '';
-
-  const vbX = page.width ? 0 : minX - 24;
-  const vbY = page.height ? 0 : minY - 24;
-  const vbW = page.width ?? Math.max(160, maxX - minX + 48);
-  const vbH = page.height ?? Math.max(120, maxY - minY + 48);
-
-  const paths = strokes
-    .map((s) => {
-      if (s.points.length === 0) return '';
-      const color = resolveInkColor(s.color, theme);
-      const step = s.points.length > 50 ? Math.ceil(s.points.length / 35) : 1;
-      const d: string[] = [];
-      for (let i = 0; i < s.points.length; i += step) {
-        d.push(`${i === 0 ? 'M' : 'L'}${s.points[i].x.toFixed(1)},${s.points[i].y.toFixed(1)}`);
-      }
-      const last = s.points[s.points.length - 1];
-      d.push(`L${last.x.toFixed(1)},${last.y.toFixed(1)}`);
-      return `<path d="${d.join(' ')}" fill="none" stroke="${color}" stroke-width="${Math.max(2, s.width * 1.2).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${s.opacity}" />`;
-    })
-    .join('');
-
-  return `<svg viewBox="${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}" class="w-full h-full" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
-}
-
 /**
  * キャンバス画面UIシェル
  * - 左上固定ナビピル（ホームへ戻る・タイトル・ページ切替/追加・ページ一覧）
@@ -248,10 +214,11 @@ export class CanvasView {
   private multiFingerTapUndo = loadSavedMultiTap();
   private dockEdge: DockEdge = loadSavedDock();
   private activePopover: PopoverKind = 'none';
-  private pagesModalOpen = false;
+  private pagesModal!: PagesModal;
   private pdfModalOpen = false;
   private pdfExportMode: PdfExportMode = 'print-white';
   private pdfPageScope: PdfPageScope = 'all';
+  private pdfSelectedPageIds: string[] = [];
   private isExportingPdf = false;
   private importStatusText = '';
   private saveStatus: 'idle' | 'saving' | 'saved' | 'error' = 'saved';
@@ -267,6 +234,7 @@ export class CanvasView {
   private toolbarEl!: HTMLElement;
   private popoverEl!: HTMLElement;
   private selectionBarEl!: HTMLElement;
+  private pageEdgesEl!: HTMLElement;
   private pagesModalEl!: HTMLElement;
   private pdfModalEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
@@ -390,6 +358,9 @@ export class CanvasView {
           style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
         ></div>
 
+        <!-- 画面端の控えめなページ送りボタン（ページ型ノート／複数ページ時） -->
+        <div data-page-edges class="pointer-events-none fixed inset-y-0 inset-x-0 z-10"></div>
+
         <!-- 複数ページサムネイル一覧モーダル -->
         <div data-pages-modal class="hidden fixed inset-0 z-40"></div>
 
@@ -414,10 +385,28 @@ export class CanvasView {
     this.toolbarEl = this.container.querySelector<HTMLElement>('[data-toolbar]')!;
     this.popoverEl = this.container.querySelector<HTMLElement>('[data-popover]')!;
     this.selectionBarEl = this.container.querySelector<HTMLElement>('[data-selection-bar]')!;
+    this.pageEdgesEl = this.container.querySelector<HTMLElement>('[data-page-edges]')!;
     this.pagesModalEl = this.container.querySelector<HTMLElement>('[data-pages-modal]')!;
     this.pdfModalEl = this.container.querySelector<HTMLElement>('[data-pdf-modal]')!;
     this.fileInputEl = this.container.querySelector<HTMLInputElement>('[data-media-file-input]')!;
     this.dockGuideEl = this.container.querySelector<HTMLElement>('[data-dock-guide]')!;
+
+    this.pagesModal = new PagesModal(this.pagesModalEl, {
+      onClose: () => this.pagesModal.close(),
+      onJumpPage: (pageId) => this.switchToPage(pageId),
+      onAddPage: (opts) => this.addPageAfterCurrent(opts),
+      onDuplicatePage: (pageId) => this.duplicatePageById(pageId),
+      onDeletePages: (pageIds) => this.deletePagesByIds(pageIds),
+      onReorderPage: (srcId, tgtId) => this.reorderPageByDrag(srcId, tgtId),
+      onMovePageOrder: (pageId, delta) => this.movePageOrder(pageId, delta),
+      onExportSelectedPdf: (pageIds) => {
+        this.pagesModal.close();
+        this.pdfSelectedPageIds = pageIds;
+        this.pdfPageScope = 'selected';
+        this.pdfModalOpen = true;
+        this.renderPdfModal();
+      },
+    });
 
     this.fileInputEl.addEventListener('change', () => {
       const file = this.fileInputEl.files?.[0];
@@ -433,6 +422,7 @@ export class CanvasView {
 
     applyThemeVars(this.rootEl, this.notebook.background.theme);
     this.renderNavPill();
+    this.renderPageEdges();
     this.renderToolbar();
     this.renderPopover();
     this.renderSelectionBar();
@@ -539,13 +529,37 @@ export class CanvasView {
     this.renderer.flush();
     this.updateZoomLabel();
     this.renderNavPill();
+    this.renderPageEdges();
     this.renderToolbar();
     this.callbacks.onNotebookChange(this.notebook);
   }
 
-  private addPageAfterCurrent(): void {
+  private addPageAfterCurrent(options?: {
+    sizePreset?: Exclude<PageSizePreset, 'infinite' | 'custom'>;
+    orientation?: PageOrientation;
+  }): void {
     const currentIdx = this.getActivePageIndex();
-    const newPage = createEmptyPage(currentIdx + 1, this.notebook.mode);
+    const currentPage = this.getActivePage();
+    const inheritedPreset: PageSizePreset =
+      options?.sizePreset ??
+      (currentPage.sizePreset === 'a4' ||
+      currentPage.sizePreset === 'b5' ||
+      currentPage.sizePreset === 'letter'
+        ? currentPage.sizePreset
+        : this.notebook.mode === 'paged'
+          ? 'a4'
+          : 'infinite');
+    const inheritedOrientation: PageOrientation =
+      options?.orientation ??
+      currentPage.orientation ??
+      (currentPage.width && currentPage.height && currentPage.width > currentPage.height
+        ? 'landscape'
+        : 'portrait');
+
+    const newPage = createEmptyPage(currentIdx + 1, this.notebook.mode, {
+      sizePreset: inheritedPreset,
+      orientation: inheritedOrientation,
+    });
     const nextPages = [...this.notebook.pages];
     nextPages.splice(currentIdx + 1, 0, newPage);
     const normalized = nextPages.map((p, idx) => ({ ...p, order: idx }));
@@ -563,8 +577,9 @@ export class CanvasView {
     this.renderer.flush();
     this.updateZoomLabel();
     this.renderNavPill();
+    this.renderPageEdges();
     this.renderToolbar();
-    if (this.pagesModalOpen) this.renderPagesModal();
+    if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
     this.callbacks.onNotebookChange(this.notebook);
   }
 
@@ -595,21 +610,23 @@ export class CanvasView {
     this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
     this.renderer.flush();
     this.renderNavPill();
-    this.renderPagesModal();
+    this.renderPageEdges();
+    if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
     this.callbacks.onNotebookChange(this.notebook);
   }
 
-  private deletePageById(pageId: string): void {
-    if (this.notebook.pages.length <= 1) return;
-    const idx = this.notebook.pages.findIndex((p) => p.id === pageId);
-    if (idx < 0) return;
+  private deletePagesByIds(pageIds: string[]): void {
+    if (pageIds.length === 0) return;
+    const removeSet = new Set(pageIds);
     const remaining = this.notebook.pages
-      .filter((p) => p.id !== pageId)
+      .filter((p) => !removeSet.has(p.id))
       .map((p, i) => ({ ...p, order: i }));
-    const nextActiveId =
-      this.notebook.activePageId === pageId
-        ? remaining[Math.min(idx, remaining.length - 1)].id
-        : this.notebook.activePageId;
+    if (remaining.length === 0) return;
+
+    const prevIdx = this.getActivePageIndex();
+    const nextActiveId = removeSet.has(this.notebook.activePageId)
+      ? remaining[Math.min(prevIdx, remaining.length - 1)].id
+      : this.notebook.activePageId;
 
     this.notebook = {
       ...this.notebook,
@@ -622,7 +639,8 @@ export class CanvasView {
     this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
     this.renderer.flush();
     this.renderNavPill();
-    this.renderPagesModal();
+    this.renderPageEdges();
+    if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
     this.callbacks.onNotebookChange(this.notebook);
   }
 
@@ -639,8 +657,105 @@ export class CanvasView {
       updatedAt: Date.now(),
     };
     this.renderNavPill();
-    this.renderPagesModal();
+    this.renderPageEdges();
+    if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
     this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private reorderPageByDrag(sourcePageId: string, targetPageId: string): void {
+    const srcIdx = this.notebook.pages.findIndex((p) => p.id === sourcePageId);
+    const tgtIdx = this.notebook.pages.findIndex((p) => p.id === targetPageId);
+    if (srcIdx < 0 || tgtIdx < 0 || srcIdx === tgtIdx) return;
+    const nextPages = [...this.notebook.pages];
+    const [moved] = nextPages.splice(srcIdx, 1);
+    nextPages.splice(tgtIdx, 0, moved);
+    this.notebook = {
+      ...this.notebook,
+      pages: nextPages.map((p, i) => ({ ...p, order: i })),
+      updatedAt: Date.now(),
+    };
+    this.renderNavPill();
+    this.renderPageEdges();
+    if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private renderPageEdges(): void {
+    const el = this.pageEdgesEl;
+    if (!el) return;
+    const total = this.notebook.pages.length;
+    const isPaged = this.notebook.mode === 'paged';
+    if (!isPaged && total <= 1) {
+      el.innerHTML = '';
+      return;
+    }
+
+    const idx = this.getActivePageIndex();
+    const hasPrev = idx > 0;
+    const hasNext = idx < total - 1;
+    // ドックが左・右にある場合は干渉しないよう反対側またはオフセットを調整
+    const leftOffset = this.dockEdge === 'left' ? 'left-[72px]' : 'left-2';
+    const rightOffset = this.dockEdge === 'right' ? 'right-[72px]' : 'right-2';
+
+    el.innerHTML = `
+      ${
+        hasPrev
+          ? `
+            <button
+              type="button"
+              data-edge-prev
+              title="前のページ (PageUp)"
+              aria-label="前のページ"
+              class="cn-btn pointer-events-auto no-touch-zoom fixed ${leftOffset} top-1/2 -translate-y-1/2 w-8 h-14 rounded-full border shadow-sm flex items-center justify-center opacity-55 hover:opacity-100 transition-opacity"
+              style="background-color: var(--cn-surface); border-color: var(--cn-border); color: var(--cn-text);"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+            </button>
+          `
+          : ''
+      }
+      ${
+        hasNext
+          ? `
+            <button
+              type="button"
+              data-edge-next
+              title="次のページ (PageDown)"
+              aria-label="次のページ"
+              class="cn-btn pointer-events-auto no-touch-zoom fixed ${rightOffset} top-1/2 -translate-y-1/2 w-8 h-14 rounded-full border shadow-sm flex items-center justify-center opacity-55 hover:opacity-100 transition-opacity"
+              style="background-color: var(--cn-surface); border-color: var(--cn-border); color: var(--cn-text);"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+          `
+          : isPaged
+            ? `
+              <button
+                type="button"
+                data-edge-add
+                title="末尾に新しいページを追加"
+                aria-label="末尾に新しいページを追加"
+                class="cn-btn pointer-events-auto no-touch-zoom fixed ${rightOffset} top-1/2 -translate-y-1/2 w-8 h-14 rounded-full border shadow-sm flex items-center justify-center opacity-55 hover:opacity-100 transition-opacity"
+                style="background-color: var(--cn-surface); border-color: var(--cn-border); color: var(--cn-accent);"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+              </button>
+            `
+            : ''
+      }
+    `;
+
+    el.querySelector('[data-edge-prev]')?.addEventListener('click', () => {
+      const i = this.getActivePageIndex();
+      if (i > 0) this.switchToPage(this.notebook.pages[i - 1].id);
+    });
+    el.querySelector('[data-edge-next]')?.addEventListener('click', () => {
+      const i = this.getActivePageIndex();
+      if (i < this.notebook.pages.length - 1) this.switchToPage(this.notebook.pages[i + 1].id);
+    });
+    el.querySelector('[data-edge-add]')?.addEventListener('click', () => {
+      this.addPageAfterCurrent();
+    });
   }
 
   // ---- ツール別のポインタ処理ディスパッチ ----
@@ -1062,9 +1177,8 @@ export class CanvasView {
         this.renderPdfModal();
         return;
       }
-      if (this.pagesModalOpen) {
-        this.pagesModalOpen = false;
-        this.renderPagesModal();
+      if (this.pagesModal.openState) {
+        this.pagesModal.close();
         return;
       }
       this.clearSelection();
@@ -1072,6 +1186,24 @@ export class CanvasView {
         this.activePopover = 'none';
         this.renderToolbar();
         this.renderPopover();
+      }
+      return;
+    }
+
+    // ページ送りショートカット（PageUp / PageDown / Alt+左右矢印）
+    if (e.key === 'PageUp' || (e.altKey && e.key === 'ArrowLeft')) {
+      const idx = this.getActivePageIndex();
+      if (idx > 0) {
+        e.preventDefault();
+        this.switchToPage(this.notebook.pages[idx - 1].id);
+      }
+      return;
+    }
+    if (e.key === 'PageDown' || (e.altKey && e.key === 'ArrowRight')) {
+      const idx = this.getActivePageIndex();
+      if (idx < this.notebook.pages.length - 1) {
+        e.preventDefault();
+        this.switchToPage(this.notebook.pages[idx + 1].id);
       }
       return;
     }
@@ -1330,8 +1462,7 @@ export class CanvasView {
     this.navPillEl.querySelector('[data-open-pages]')?.addEventListener('click', () => {
       this.activePopover = 'none';
       this.renderPopover();
-      this.pagesModalOpen = true;
-      this.renderPagesModal();
+      this.pagesModal.open(this.notebook);
     });
 
     this.navPillEl.querySelector('[data-add-page]')?.addEventListener('click', () =>
@@ -1848,6 +1979,15 @@ export class CanvasView {
     // 4. 用紙・表紙・設定ポップオーバー
     const currentTheme = this.notebook.background.theme;
     const currentPattern = this.notebook.background.pattern;
+    const activePage = this.getActivePage();
+    const pagePatternOverride = activePage.backgroundPatternOverride;
+    const isPaged = this.notebook.mode === 'paged';
+    const currentSizePreset = activePage.sizePreset;
+    const currentOrientation: PageOrientation =
+      activePage.orientation ??
+      (activePage.width && activePage.height && activePage.width > activePage.height
+        ? 'landscape'
+        : 'portrait');
     const cover = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
 
     el.innerHTML = `
@@ -1880,7 +2020,7 @@ export class CanvasView {
       </div>
 
       <div class="space-y-2">
-        <div class="text-xs font-medium" style="color: var(--cn-text-muted);">罫線パターン</div>
+        <div class="text-xs font-medium" style="color: var(--cn-text-muted);">ノート共通の罫線パターン</div>
         <div class="grid grid-cols-4 gap-1.5">
           ${PATTERN_OPTIONS.map((p) => {
             const active = currentPattern === p.id;
@@ -1899,6 +2039,78 @@ export class CanvasView {
           }).join('')}
         </div>
       </div>
+
+      ${
+        isPaged
+          ? `
+            <!-- このページの用紙サイズ・向き・罫線上書き（Task 7） -->
+            <div class="pt-2 border-t space-y-2.5" style="border-color: var(--cn-border);">
+              <div class="text-xs font-medium" style="color: var(--cn-text-muted);">このページの用紙サイズ・向き</div>
+              <div class="flex items-center gap-1.5">
+                <div class="grid grid-cols-3 gap-1 flex-1">
+                  ${(['a4', 'b5', 'letter'] as const)
+                    .map((preset) => {
+                      const active = currentSizePreset === preset;
+                      return `
+                        <button
+                          type="button"
+                          data-set-page-size="${preset}"
+                          class="cn-btn py-1.5 rounded-lg border text-xs font-medium"
+                          style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                            active ? 'var(--cn-active-bg)' : 'transparent'
+                          }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                        >${PAGE_SIZE_PRESETS[preset].label}</button>
+                      `;
+                    })
+                    .join('')}
+                </div>
+                <div class="grid grid-cols-2 gap-1 shrink-0">
+                  ${(['portrait', 'landscape'] as const)
+                    .map((ori) => {
+                      const active = currentOrientation === ori;
+                      return `
+                        <button
+                          type="button"
+                          data-set-page-orientation="${ori}"
+                          class="cn-btn py-1.5 px-2 rounded-lg border text-xs font-medium"
+                          style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                            active ? 'var(--cn-hover)' : 'transparent'
+                          }; color: var(--cn-text);"
+                        >${ori === 'portrait' ? '縦' : '横'}</button>
+                      `;
+                    })
+                    .join('')}
+                </div>
+              </div>
+
+              <div class="text-xs font-medium" style="color: var(--cn-text-muted);">このページの罫線（上書き）</div>
+              <div class="grid grid-cols-5 gap-1">
+                <button
+                  type="button"
+                  data-set-page-pattern="inherit"
+                  class="cn-btn py-1 rounded-lg border text-[11px] font-medium"
+                  style="border-color: ${!pagePatternOverride ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    !pagePatternOverride ? 'var(--cn-active-bg)' : 'transparent'
+                  }; color: ${!pagePatternOverride ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                >共通</button>
+                ${PATTERN_OPTIONS.map((p) => {
+                  const active = pagePatternOverride === p.id;
+                  return `
+                    <button
+                      type="button"
+                      data-set-page-pattern="${p.id}"
+                      class="cn-btn py-1 rounded-lg border text-[11px] font-medium"
+                      style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                        active ? 'var(--cn-active-bg)' : 'transparent'
+                      }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                    >${p.label}</button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `
+          : ''
+      }
 
       <!-- 表紙デザイン（ホーム画面表示用） -->
       <div class="pt-2 border-t space-y-2.5" style="border-color: var(--cn-border);">
@@ -1976,160 +2188,6 @@ export class CanvasView {
     `;
 
     this.bindBgPopoverEvents();
-  }
-
-  // ---- 複数ページサムネイル一覧モーダル ----
-
-  private renderPagesModal(): void {
-    const el = this.pagesModalEl;
-    if (!this.pagesModalOpen) {
-      el.classList.add('hidden');
-      el.innerHTML = '';
-      return;
-    }
-
-    el.classList.remove('hidden');
-    const tokens = getThemeTokens(this.notebook.background.theme);
-    const activeId = this.notebook.activePageId;
-    const total = this.notebook.pages.length;
-
-    el.innerHTML = `
-      <div class="w-full h-full bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4" data-pages-backdrop>
-        <div
-          class="cn-popover w-full max-w-3xl max-h-[84dvh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
-          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
-          role="dialog"
-          aria-modal="true"
-          aria-label="ページ一覧"
-        >
-          <div class="px-5 py-3.5 border-b flex items-center justify-between" style="border-color: var(--cn-border);">
-            <div>
-              <h2 class="text-base font-semibold">${escapeHtml(this.notebook.title)} — ページ一覧</h2>
-              <p class="text-xs mt-0.5 tabular-nums" style="color: var(--cn-text-muted);">全 ${total} ページ</p>
-            </div>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                data-modal-add-page
-                class="cn-btn h-8 px-3 rounded-lg text-xs font-medium"
-                style="background-color: var(--cn-active-bg); color: var(--cn-active-text);"
-              >+ ページ追加</button>
-              <button
-                type="button"
-                data-close-pages
-                aria-label="閉じる"
-                class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center"
-                style="color: var(--cn-text-muted);"
-              >✕</button>
-            </div>
-          </div>
-
-          <div class="p-5 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-            ${this.notebook.pages
-              .map((page, idx) => {
-                const isCurrent = page.id === activeId;
-                const miniSvg = buildPageMiniSvg(page, this.notebook.background.theme);
-                return `
-                  <div
-                    class="rounded-xl border overflow-hidden flex flex-col"
-                    style="border-color: ${isCurrent ? 'var(--cn-accent)' : 'var(--cn-border)'}; box-shadow: ${
-                      isCurrent ? '0 0 0 2px rgba(37,99,235,0.22)' : 'none'
-                    };"
-                  >
-                    <button
-                      type="button"
-                      data-jump-page="${page.id}"
-                      class="relative aspect-[3/4] w-full overflow-hidden border-b"
-                      style="background-color: ${tokens.canvasBg}; border-color: var(--cn-border);"
-                    >
-                      ${
-                        miniSvg
-                          ? `<div class="absolute inset-2">${miniSvg}</div>`
-                          : `<div class="absolute inset-0 flex items-center justify-center text-xs" style="color: var(--cn-text-muted);">白紙</div>`
-                      }
-                      <span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums" style="background-color: var(--cn-surface); color: var(--cn-text);">${idx + 1}</span>
-                    </button>
-
-                    <div class="p-1.5 flex items-center justify-between gap-1 text-xs">
-                      <div class="flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          data-move-page-left="${page.id}"
-                          ${idx === 0 ? 'disabled' : ''}
-                          title="左へ移動"
-                          class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === 0 ? 'opacity-25' : ''}"
-                        >←</button>
-                        <button
-                          type="button"
-                          data-move-page-right="${page.id}"
-                          ${idx === total - 1 ? 'disabled' : ''}
-                          title="右へ移動"
-                          class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === total - 1 ? 'opacity-25' : ''}"
-                        >→</button>
-                      </div>
-                      <div class="flex items-center gap-1">
-                        <button type="button" data-dup-page="${page.id}" title="複製" class="cn-btn px-1.5 py-0.5 rounded hover:opacity-75">複製</button>
-                        ${
-                          total > 1
-                            ? `<button type="button" data-del-page="${page.id}" title="削除" class="cn-btn px-1.5 py-0.5 rounded text-red-500 hover:bg-red-500/10">削除</button>`
-                            : ''
-                        }
-                      </div>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        </div>
-      </div>
-    `;
-
-    el.querySelector('[data-pages-backdrop]')?.addEventListener('click', (e) => {
-      if (e.target === e.currentTarget) {
-        this.pagesModalOpen = false;
-        this.renderPagesModal();
-      }
-    });
-    el.querySelector('[data-close-pages]')?.addEventListener('click', () => {
-      this.pagesModalOpen = false;
-      this.renderPagesModal();
-    });
-    el.querySelector('[data-modal-add-page]')?.addEventListener('click', () =>
-      this.addPageAfterCurrent(),
-    );
-    el.querySelectorAll<HTMLButtonElement>('[data-jump-page]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.jumpPage;
-        this.pagesModalOpen = false;
-        this.renderPagesModal();
-        if (id) this.switchToPage(id);
-      });
-    });
-    el.querySelectorAll<HTMLButtonElement>('[data-move-page-left]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.movePageLeft;
-        if (id) this.movePageOrder(id, -1);
-      });
-    });
-    el.querySelectorAll<HTMLButtonElement>('[data-move-page-right]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.movePageRight;
-        if (id) this.movePageOrder(id, 1);
-      });
-    });
-    el.querySelectorAll<HTMLButtonElement>('[data-dup-page]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.dupPage;
-        if (id) this.duplicatePageById(id);
-      });
-    });
-    el.querySelectorAll<HTMLButtonElement>('[data-del-page]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.delPage;
-        if (id) this.deletePageById(id);
-      });
-    });
   }
 
   // ---- イベントバインド ----
@@ -2331,6 +2389,90 @@ export class CanvasView {
       });
     });
 
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-page-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.setPageSize as Exclude<PageSizePreset, 'infinite' | 'custom'>;
+        const active = this.getActivePage();
+        const ori: PageOrientation =
+          active.orientation ??
+          (active.width && active.height && active.width > active.height ? 'landscape' : 'portrait');
+        const dims = getPageDimensions(preset, ori);
+        this.commitPageUpdate((p) => ({
+          ...p,
+          sizePreset: preset,
+          orientation: ori,
+          width: dims.width,
+          height: dims.height,
+          camera: { x: 0, y: 0, zoom: 1, rotation: 0 },
+        }));
+        this.syncCameraForActivePage();
+        this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+        this.renderer.flush();
+        this.updateZoomLabel();
+        this.renderPopover();
+      });
+    });
+
+    this.popoverEl
+      .querySelectorAll<HTMLButtonElement>('[data-set-page-orientation]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextOri = btn.dataset.setPageOrientation as PageOrientation;
+          const active = this.getActivePage();
+          let nextW = active.width ?? 794;
+          let nextH = active.height ?? 1123;
+          if (
+            active.sizePreset === 'a4' ||
+            active.sizePreset === 'b5' ||
+            active.sizePreset === 'letter'
+          ) {
+            const dims = getPageDimensions(active.sizePreset, nextOri);
+            nextW = dims.width;
+            nextH = dims.height;
+          } else {
+            const currentlyLandscape = nextW > nextH;
+            if ((nextOri === 'landscape') !== currentlyLandscape) {
+              [nextW, nextH] = [nextH, nextW];
+            }
+          }
+          this.commitPageUpdate((p) => ({
+            ...p,
+            orientation: nextOri,
+            width: nextW,
+            height: nextH,
+            camera: { x: 0, y: 0, zoom: 1, rotation: 0 },
+          }));
+          this.syncCameraForActivePage();
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+          this.renderer.flush();
+          this.updateZoomLabel();
+          this.renderPopover();
+        });
+      });
+
+    this.popoverEl
+      .querySelectorAll<HTMLButtonElement>('[data-set-page-pattern]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.setPagePattern;
+          const override = val === 'inherit' ? undefined : (val as BackgroundPattern);
+          this.commitPageUpdate((p) => ({
+            ...p,
+            backgroundPatternOverride: override,
+          }));
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+          this.renderPopover();
+        });
+      });
+
     this.popoverEl.querySelector<HTMLButtonElement>('[data-toggle-cover]')?.addEventListener('click', () => {
       const current = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
       this.notebook = {
@@ -2433,6 +2575,7 @@ export class CanvasView {
         // ignore
       }
       this.renderToolbar();
+      this.renderPageEdges();
     }
     this.previewDockEdge = null;
   };
@@ -2506,26 +2649,72 @@ export class CanvasView {
   private async handleImportFile(file: File): Promise<void> {
     const page = this.getActivePage();
     const rect = this.stageEl.getBoundingClientRect();
-    const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
-
-    let anchorX: number;
-    let anchorY: number;
-    let maxWidth: number | undefined;
-
-    if (isPaged && page.width) {
-      anchorX = page.width * 0.5;
-      anchorY = 40;
-      maxWidth = page.width - 48;
-    } else {
-      const center = screenToWorld(this.camera, rect.width * 0.5, rect.height * 0.35);
-      anchorX = center.x;
-      anchorY = center.y;
-    }
+    const isPagedNotebook = this.notebook.mode === 'paged';
+    const isPdf =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
 
     this.importStatusText = '読み込み中...';
     this.updateSaveLabel();
 
     try {
+      // ページ型ノート＋PDF のときは各PDFページを 1ノートページ として展開（Task 7 決定 1: A）
+      if (isPagedNotebook && isPdf) {
+        const importedPages = await importPdfAsPages(file, {
+          onProgress: (curr, total) => {
+            this.importStatusText = `PDFページ展開中 (${curr}/${total})`;
+            this.updateSaveLabel();
+          },
+        });
+        if (importedPages.length > 0) {
+          const currentIdx = this.getActivePageIndex();
+          const currentIsEmpty =
+            page.strokes.length === 0 && page.assets.length === 0;
+          const nextPages = [...this.notebook.pages];
+          if (currentIsEmpty) {
+            nextPages.splice(currentIdx, 1, ...importedPages);
+          } else {
+            nextPages.splice(currentIdx + 1, 0, ...importedPages);
+          }
+          const normalized = nextPages.map((p, idx) => ({ ...p, order: idx }));
+          this.clearSelection();
+          this.history.clear();
+          this.notebook = {
+            ...this.notebook,
+            pages: normalized,
+            activePageId: importedPages[0].id,
+            updatedAt: Date.now(),
+          };
+          this.syncCameraForActivePage();
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+          this.renderer.flush();
+          this.updateZoomLabel();
+          this.renderNavPill();
+          this.renderPageEdges();
+          if (this.pagesModal.openState) this.pagesModal.render(this.notebook);
+          this.callbacks.onNotebookChange(this.notebook);
+        }
+        return;
+      }
+
+      const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
+      let anchorX: number;
+      let anchorY: number;
+      let maxWidth: number | undefined;
+
+      if (isPaged && page.width) {
+        anchorX = page.width * 0.5;
+        anchorY = 40;
+        maxWidth = page.width - 48;
+      } else {
+        const center = screenToWorld(this.camera, rect.width * 0.5, rect.height * 0.35);
+        anchorX = center.x;
+        anchorY = center.y;
+      }
+
       const assets = await importMediaFile(file, {
         anchorX,
         anchorY,
@@ -2612,11 +2801,11 @@ export class CanvasView {
                 ? `
                   <div class="space-y-1.5">
                     <div class="text-xs font-medium" style="color: var(--cn-text-muted);">出力範囲</div>
-                    <div class="grid grid-cols-2 gap-2">
+                    <div class="grid ${this.pdfSelectedPageIds.length > 0 ? 'grid-cols-3' : 'grid-cols-2'} gap-2">
                       <button
                         type="button"
                         data-pdf-scope="all"
-                        class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                        class="cn-btn py-2 px-2.5 rounded-xl border text-xs sm:text-sm font-medium"
                         style="border-color: ${this.pdfPageScope === 'all' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
                           this.pdfPageScope === 'all' ? 'var(--cn-active-bg)' : 'transparent'
                         }; color: ${this.pdfPageScope === 'all' ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
@@ -2624,11 +2813,25 @@ export class CanvasView {
                       <button
                         type="button"
                         data-pdf-scope="current"
-                        class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                        class="cn-btn py-2 px-2.5 rounded-xl border text-xs sm:text-sm font-medium"
                         style="border-color: ${this.pdfPageScope === 'current' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
                           this.pdfPageScope === 'current' ? 'var(--cn-active-bg)' : 'transparent'
                         }; color: ${this.pdfPageScope === 'current' ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
-                      >現在のページのみ</button>
+                      >現在ページ</button>
+                      ${
+                        this.pdfSelectedPageIds.length > 0
+                          ? `
+                            <button
+                              type="button"
+                              data-pdf-scope="selected"
+                              class="cn-btn py-2 px-2.5 rounded-xl border text-xs sm:text-sm font-medium"
+                              style="border-color: ${this.pdfPageScope === 'selected' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                                this.pdfPageScope === 'selected' ? 'var(--cn-active-bg)' : 'transparent'
+                              }; color: ${this.pdfPageScope === 'selected' ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                            >選択 (${this.pdfSelectedPageIds.length}P)</button>
+                          `
+                          : ''
+                      }
                     </div>
                   </div>
                 `
@@ -2698,9 +2901,11 @@ export class CanvasView {
       await exportAndSaveVectorPdf(this.notebook, {
         mode: this.pdfExportMode,
         scope: this.pdfPageScope,
+        pageIds: this.pdfPageScope === 'selected' ? this.pdfSelectedPageIds : undefined,
         margin: 40,
       });
       this.pdfModalOpen = false;
+      this.pdfSelectedPageIds = [];
     } catch (err) {
       console.error('[CanvasNote] PDF export failed:', err);
       alert('PDF書き出しに失敗しました');

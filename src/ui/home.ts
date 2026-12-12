@@ -1,13 +1,17 @@
-import type {
-  BackgroundPattern,
-  BackgroundSettings,
-  BackgroundTheme,
-  CoverPattern,
-  Notebook,
-  NotebookCover,
-  NotebookMode,
+import {
+  PAGE_SIZE_PRESETS,
+  type BackgroundPattern,
+  type BackgroundSettings,
+  type BackgroundTheme,
+  type CoverPattern,
+  type Notebook,
+  type NotebookCover,
+  type NotebookMode,
+  type PageOrientation,
+  type PageSizePreset,
 } from '../types/note';
-import { getThemeTokens, resolveInkColor } from './theme';
+import { buildPagePreviewSvg } from './pagesModal';
+import { getThemeTokens } from './theme';
 
 export interface HomeViewCallbacks {
   onOpenNotebook: (id: string) => void;
@@ -16,6 +20,8 @@ export interface HomeViewCallbacks {
     mode: NotebookMode;
     background: BackgroundSettings;
     cover: NotebookCover;
+    pageSizePreset?: PageSizePreset;
+    pageOrientation?: PageOrientation;
   }) => void;
   onRenameNotebook: (id: string, nextTitle: string) => void;
   onDeleteNotebook: (id: string) => void;
@@ -136,51 +142,8 @@ function renderCoverPreviewHtml(cover: NotebookCover, title: string, pageCount: 
 
 function buildStrokePreviewSvg(notebook: Notebook): string {
   const firstPage = notebook.pages[0];
-  if (!firstPage || firstPage.strokes.length === 0) {
-    return '';
-  }
-
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-
-  const strokes = firstPage.strokes.slice(0, 80);
-  for (const s of strokes) {
-    if (s.bbox.minX < minX) minX = s.bbox.minX;
-    if (s.bbox.minY < minY) minY = s.bbox.minY;
-    if (s.bbox.maxX > maxX) maxX = s.bbox.maxX;
-    if (s.bbox.maxY > maxY) maxY = s.bbox.maxY;
-  }
-
-  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
-    return '';
-  }
-
-  const pad = 28;
-  const vbX = minX - pad;
-  const vbY = minY - pad;
-  const vbW = Math.max(180, maxX - minX + pad * 2);
-  const vbH = Math.max(112, maxY - minY + pad * 2);
-
-  const paths = strokes
-    .map((stroke) => {
-      if (stroke.points.length === 0) return '';
-      const color = resolveInkColor(stroke.color, notebook.background.theme);
-      const step = stroke.points.length > 60 ? Math.ceil(stroke.points.length / 40) : 1;
-      const coords: string[] = [];
-      for (let i = 0; i < stroke.points.length; i += step) {
-        const p = stroke.points[i];
-        coords.push(`${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`);
-      }
-      const last = stroke.points[stroke.points.length - 1];
-      coords.push(`L${last.x.toFixed(1)},${last.y.toFixed(1)}`);
-
-      return `<path d="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="${Math.max(2, stroke.width * 1.15).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${stroke.opacity}" />`;
-    })
-    .join('');
-
-  return `<svg viewBox="${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}" class="w-full h-full" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
+  if (!firstPage) return '';
+  return buildPagePreviewSvg(firstPage, notebook.background);
 }
 
 /**
@@ -195,6 +158,8 @@ export class HomeView {
   private isCreateModalOpen = false;
   private draftTitle = '';
   private draftMode: NotebookMode = 'paged';
+  private draftPageSize: Exclude<PageSizePreset, 'infinite' | 'custom'> = 'a4';
+  private draftPageOrientation: PageOrientation = 'portrait';
   private draftTheme: BackgroundTheme = 'white';
   private draftPattern: BackgroundPattern = 'grid';
   private draftCoverEnabled = true;
@@ -249,6 +214,8 @@ export class HomeView {
     this.isCreateModalOpen = true;
     this.draftTitle = this.buildDefaultNotebookTitle();
     this.draftMode = 'paged';
+    this.draftPageSize = 'a4';
+    this.draftPageOrientation = 'portrait';
     this.draftTheme = 'white';
     this.draftPattern = 'grid';
     this.draftCoverEnabled = true;
@@ -587,6 +554,51 @@ export class HomeView {
               </div>
             </div>
 
+            ${
+              this.draftMode === 'paged'
+                ? `
+                  <!-- 用紙サイズ・向き（ページ型ノート時） -->
+                  <div class="space-y-1.5">
+                    <span class="block text-sm font-medium text-slate-700">用紙サイズ・向き</span>
+                    <div class="flex items-center gap-2">
+                      <div class="grid grid-cols-3 p-1 rounded-lg bg-slate-100 flex-1">
+                        ${(['a4', 'b5', 'letter'] as const)
+                          .map((preset) => {
+                            const active = this.draftPageSize === preset;
+                            return `
+                              <button
+                                type="button"
+                                data-draft-page-size="${preset}"
+                                class="cn-btn py-1 text-xs font-medium rounded-md ${
+                                  active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                                }"
+                              >${PAGE_SIZE_PRESETS[preset].label}</button>
+                            `;
+                          })
+                          .join('')}
+                      </div>
+                      <div class="grid grid-cols-2 p-1 rounded-lg bg-slate-100 shrink-0">
+                        ${(['portrait', 'landscape'] as const)
+                          .map((ori) => {
+                            const active = this.draftPageOrientation === ori;
+                            return `
+                              <button
+                                type="button"
+                                data-draft-page-ori="${ori}"
+                                class="cn-btn px-2.5 py-1 text-xs font-medium rounded-md ${
+                                  active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                                }"
+                              >${ori === 'portrait' ? '縦' : '横'}</button>
+                            `;
+                          })
+                          .join('')}
+                      </div>
+                    </div>
+                  </div>
+                `
+                : ''
+            }
+
             <!-- 表紙デザイン -->
             <div class="space-y-2">
               <div class="flex items-center justify-between">
@@ -814,6 +826,23 @@ export class HomeView {
       });
     });
 
+    this.container.querySelectorAll<HTMLButtonElement>('[data-draft-page-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.draftPageSize = btn.dataset.draftPageSize as Exclude<
+          PageSizePreset,
+          'infinite' | 'custom'
+        >;
+        this.render();
+      });
+    });
+
+    this.container.querySelectorAll<HTMLButtonElement>('[data-draft-page-ori]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.draftPageOrientation = btn.dataset.draftPageOri as PageOrientation;
+        this.render();
+      });
+    });
+
     this.container.querySelector<HTMLButtonElement>('[data-draft-toggle-cover]')?.addEventListener('click', () => {
       this.draftCoverEnabled = !this.draftCoverEnabled;
       this.render();
@@ -864,6 +893,8 @@ export class HomeView {
           color: this.draftCoverColor,
           pattern: this.draftCoverPattern,
         },
+        pageSizePreset: this.draftMode === 'paged' ? this.draftPageSize : ('infinite' as const),
+        pageOrientation: this.draftMode === 'paged' ? this.draftPageOrientation : undefined,
       };
       this.isCreateModalOpen = false;
       this.callbacks.onCreateNotebook(options);

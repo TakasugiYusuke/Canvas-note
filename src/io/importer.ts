@@ -1,6 +1,12 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { generateId, type Asset } from '../types/note';
+import {
+  createDefaultCamera,
+  generateId,
+  type Asset,
+  type Page,
+  type PageOrientation,
+} from '../types/note';
 
 // 外部CDNを使わずローカルバンドルされた worker を使用（完全オフラインPWA対応）
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -178,4 +184,90 @@ export async function importMediaFile(file: File, options: ImportOptions): Promi
     return importImageFile(file, options);
   }
   throw new Error(`未対応のファイル形式です: ${file.name}`);
+}
+
+/**
+ * ページ型ノート向け：複数ページPDFの各ページを「1 PDFページ ＝ 1 ノートページ」として展開する。
+ * Task 7 決定 1: A — 各PDFページの縦横比に合わせて新規ページの用紙サイズを自動設定する。
+ */
+export async function importPdfAsPages(
+  file: File,
+  options?: {
+    onProgress?: (current: number, total: number) => void;
+  },
+): Promise<Page[]> {
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+  const pdf = await loadingTask.promise;
+
+  const totalPages = pdf.numPages;
+  const pages: Page[] = [];
+  const now = Date.now();
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    options?.onProgress?.(pageNum, totalPages);
+
+    const pdfPage = await pdf.getPage(pageNum);
+    const baseViewport = pdfPage.getViewport({ scale: 1 });
+    const aspect = baseViewport.width / Math.max(1, baseViewport.height);
+    const orientation: PageOrientation = aspect >= 1 ? 'landscape' : 'portrait';
+
+    // 縦長はA4幅(794px)基準、横長（スライド等）はA4横幅(1123px)基準で縦横比を厳密維持
+    const targetWidth = orientation === 'landscape' ? 1123 : 794;
+    const displayScale = targetWidth / Math.max(1, baseViewport.width);
+    const pageW = Math.round(baseViewport.width * displayScale);
+    const pageH = Math.round(baseViewport.height * displayScale);
+
+    const renderScale = Math.min(2.5, Math.max(1.5, displayScale * 2));
+    const renderViewport = pdfPage.getViewport({ scale: renderScale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(renderViewport.width);
+    canvas.height = Math.round(renderViewport.height);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      throw new Error('Failed to create 2D context for PDF rendering');
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await pdfPage.render({
+      canvasContext: ctx,
+      viewport: renderViewport,
+      canvas,
+    }).promise;
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const asset: Asset = {
+      id: generateId('asset'),
+      kind: 'pdf-page',
+      x: 0,
+      y: 0,
+      width: pageW,
+      height: pageH,
+      mimeType: 'image/jpeg',
+      dataUrl,
+      sourceName: file.name,
+      pageNumber: pageNum,
+      createdAt: now,
+    };
+
+    pages.push({
+      id: generateId('page'),
+      order: pageNum - 1,
+      sizePreset: 'custom',
+      orientation,
+      width: pageW,
+      height: pageH,
+      backgroundPatternOverride: 'blank',
+      strokes: [],
+      assets: [asset],
+      camera: createDefaultCamera(),
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  return pages;
 }

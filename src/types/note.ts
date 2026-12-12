@@ -35,6 +35,30 @@ export interface NotebookCover {
 /** ページサイズプリセット（無限キャンバス時は 'infinite'） */
 export type PageSizePreset = 'infinite' | 'a4' | 'b5' | 'letter' | 'custom';
 
+/** 用紙の向き */
+export type PageOrientation = 'portrait' | 'landscape';
+
+/** 定型用紙プリセットの基準寸法（96dpi 相当・縦向き基準 px） */
+export const PAGE_SIZE_PRESETS: Record<
+  Exclude<PageSizePreset, 'infinite' | 'custom'>,
+  { label: string; width: number; height: number }
+> = {
+  a4: { label: 'A4', width: 794, height: 1123 },
+  b5: { label: 'B5', width: 688, height: 972 },
+  letter: { label: 'Letter', width: 816, height: 1056 },
+};
+
+/** プリセットと向きから用紙幅・高さを計算する */
+export function getPageDimensions(
+  preset: Exclude<PageSizePreset, 'infinite' | 'custom'>,
+  orientation: PageOrientation = 'portrait',
+): { width: number; height: number } {
+  const base = PAGE_SIZE_PRESETS[preset];
+  return orientation === 'landscape'
+    ? { width: base.height, height: base.width }
+    : { width: base.width, height: base.height };
+}
+
 /** ビューポートカリング・当たり判定用のバウンディングボックス（ワールド座標） */
 export interface BBox {
   minX: number;
@@ -117,10 +141,14 @@ export interface Page {
   id: string;
   order: number;
   sizePreset: PageSizePreset;
+  /** 用紙の向き（ページ型ノート時） */
+  orientation?: PageOrientation;
   /** ページ型ノート時の用紙幅（無限キャンバス時は未指定） */
   width?: number;
   /** ページ型ノート時の用紙高さ（無限キャンバス時は未指定） */
   height?: number;
+  /** ページ単位の罫線パターン上書き（省略時はノート共通設定を継承） */
+  backgroundPatternOverride?: BackgroundPattern;
   strokes: Stroke[];
   assets: Asset[];
   camera: CameraState;
@@ -206,17 +234,68 @@ export function computeStrokeBBox(points: StrokePoint[], padding = 0): BBox {
   };
 }
 
+/** ページに適用される最終的な背景設定を解決する（ページ別パターン上書き対応） */
+export function resolvePageBackground(
+  notebookBg: BackgroundSettings,
+  page: Pick<Page, 'backgroundPatternOverride'>,
+): BackgroundSettings {
+  if (!page.backgroundPatternOverride) {
+    return notebookBg;
+  }
+  return {
+    ...notebookBg,
+    pattern: page.backgroundPatternOverride,
+  };
+}
+
+export interface CreatePageOptions {
+  sizePreset?: PageSizePreset;
+  orientation?: PageOrientation;
+  width?: number;
+  height?: number;
+  backgroundPatternOverride?: BackgroundPattern;
+}
+
 /** 空のページを生成する */
-export function createEmptyPage(order = 0, mode: NotebookMode = 'infinite'): Page {
+export function createEmptyPage(
+  order = 0,
+  mode: NotebookMode = 'infinite',
+  options?: CreatePageOptions,
+): Page {
   const now = Date.now();
   const isPaged = mode === 'paged';
+  const orientation: PageOrientation = options?.orientation ?? 'portrait';
+
+  let sizePreset: PageSizePreset = options?.sizePreset ?? (isPaged ? 'a4' : 'infinite');
+  let width: number | undefined = options?.width;
+  let height: number | undefined = options?.height;
+
+  if (isPaged && sizePreset === 'infinite') {
+    sizePreset = 'a4';
+  }
+  if (isPaged) {
+    if (sizePreset === 'a4' || sizePreset === 'b5' || sizePreset === 'letter') {
+      const dims = getPageDimensions(sizePreset, orientation);
+      width = width ?? dims.width;
+      height = height ?? dims.height;
+    } else {
+      width = width ?? 794;
+      height = height ?? 1123;
+    }
+  } else {
+    sizePreset = 'infinite';
+    width = undefined;
+    height = undefined;
+  }
+
   return {
     id: generateId('page'),
     order,
-    sizePreset: isPaged ? 'a4' : 'infinite',
-    // A4 縦（96dpi 相当の基準サイズ: 794 x 1123）
-    width: isPaged ? 794 : undefined,
-    height: isPaged ? 1123 : undefined,
+    sizePreset,
+    orientation: isPaged ? orientation : undefined,
+    width,
+    height,
+    backgroundPatternOverride: options?.backgroundPatternOverride,
     strokes: [],
     assets: [],
     camera: createDefaultCamera(),
@@ -239,10 +318,15 @@ export function createEmptyNotebook(options?: {
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
   cover?: NotebookCover;
+  pageSizePreset?: PageSizePreset;
+  pageOrientation?: PageOrientation;
 }): Notebook {
   const now = Date.now();
   const mode: NotebookMode = options?.mode ?? 'infinite';
-  const firstPage = createEmptyPage(0, mode);
+  const firstPage = createEmptyPage(0, mode, {
+    sizePreset: options?.pageSizePreset,
+    orientation: options?.pageOrientation,
+  });
   const defaultBg = createDefaultBackground();
 
   return {
