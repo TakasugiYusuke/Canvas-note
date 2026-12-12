@@ -345,19 +345,19 @@ export class CanvasView {
           class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
         ></div>
 
-        <!-- 常に上端固定：フル幅スリムヘッダー（左: 一覧・タイトル・ページ / 右: 保存・用紙・ペン専用・ズーム） -->
+        <!-- 常に上端固定：フル幅スリムヘッダー（ソリッド背景でくっきり鮮明表示） -->
         <nav
           data-nav-pill
           aria-label="ノートナビゲーション"
-          class="no-touch-zoom absolute top-0 left-0 right-0 z-20 border-b backdrop-blur-md flex items-center justify-between gap-2 px-3"
-          style="padding-top: env(safe-area-inset-top, 0px); min-height: calc(44px + env(safe-area-inset-top, 0px)); background-color: var(--cn-surface); border-color: var(--cn-border);"
+          class="no-touch-zoom absolute top-0 left-0 right-0 z-20 border-b flex items-center justify-between gap-2 px-3"
+          style="padding-top: env(safe-area-inset-top, 0px); min-height: calc(44px + env(safe-area-inset-top, 0px)); background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
         ></nav>
 
-        <!-- 4辺可動フローティング描画ツールバー（描画・編集道具のみのスリムピル） -->
+        <!-- 4辺可動フローティング描画ツールバー（ソリッド背景・内容幅ぴったり） -->
         <header
           data-toolbar
-          class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-md"
-          style="background-color: var(--cn-surface); border-color: var(--cn-border);"
+          class="no-touch-zoom absolute z-20 w-max rounded-2xl border shadow-md"
+          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
         ></header>
 
         <!-- ポップオーバー（ペン設定 / 5段階手ブレ補正 / 消しゴムサイズ / 用紙・表紙・設定） -->
@@ -1394,8 +1394,8 @@ export class CanvasView {
     this.toolbarEl.innerHTML = `
       <div class="flex ${
         vertical
-          ? 'flex-col items-center py-2.5 px-1.5 gap-2 max-h-[82dvh] overflow-y-auto'
-          : 'flex-row items-center gap-1.5 sm:gap-2 px-2.5 min-h-[50px] overflow-x-auto'
+          ? 'flex-col items-center py-2.5 px-1.5 gap-2'
+          : 'flex-row items-center gap-1.5 sm:gap-2 px-3 min-h-[50px] whitespace-nowrap'
       }">
         <!-- 4辺移動ドラッグハンドル -->
         <button
@@ -1403,8 +1403,8 @@ export class CanvasView {
           data-toolbar-drag
           title="ドラッグして上・下・左・右へ移動"
           aria-label="ツールバーをドラッグして移動"
-          class="cn-btn shrink-0 w-7 h-7 rounded-lg flex items-center justify-center cursor-grab active:cursor-grabbing"
-          style="color: var(--cn-text-muted);"
+          style="color: var(--cn-text-muted); touch-action: none;"
+          class="cn-btn shrink-0 w-8 h-8 rounded-lg flex items-center justify-center cursor-grab active:cursor-grabbing"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <circle cx="9" cy="6" r="1.7"></circle>
@@ -2050,7 +2050,12 @@ export class CanvasView {
 
   private bindToolbarEvents(): void {
     const dragHandle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-toolbar-drag]');
-    dragHandle?.addEventListener('pointerdown', this.handleToolbarDragStart);
+    if (dragHandle) {
+      dragHandle.addEventListener('pointerdown', this.handleToolbarDragStart);
+      const blockScroll = (e: TouchEvent) => e.preventDefault();
+      dragHandle.addEventListener('touchstart', blockScroll, { passive: false });
+      dragHandle.addEventListener('touchmove', blockScroll, { passive: false });
+    }
 
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-tool-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2299,6 +2304,12 @@ export class CanvasView {
     e.preventDefault();
     e.stopPropagation();
     this.draggingToolbarPointerId = e.pointerId;
+    const target = e.currentTarget as HTMLElement | null;
+    try {
+      target?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     this.activePopover = 'none';
     this.renderPopover();
 
