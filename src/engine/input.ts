@@ -43,14 +43,15 @@ interface TrackedPointer {
 }
 
 /**
- * iPadOS Safari で手のひら（Palm）と判定する接触サイズ閾値（px）。
- * 通常の指先タッチより大きく接触する手のひら・小指側面を弾く。
+ * iPadOS Safari で明らかに手のひら（Palm）と判定する接触サイズ閾値（px）。
+ * 注意: iPadOS Safari の通常指タッチは width/height が 40〜60px になるため、
+ * 通常の指パン・ピンチを絶対に弾かないよう 85px 以上のみパーム扱いとする。
  */
-const PALM_CONTACT_THRESHOLD_PX = 38;
+const PALM_CONTACT_THRESHOLD_PX = 85;
 /** Apple Pencil 接地・ホバー・離脱後にタッチ入力を抑止するクールダウン時間（ms） */
 const PEN_PALM_COOLDOWN_MS = 450;
 /** 1本指パン開始時の誤接触デッドゾーン（px） */
-const PAN_START_DEADZONE_PX = 8;
+const PAN_START_DEADZONE_PX = 6;
 /** 2本指回転の誤爆防止デッドゾーン（ラジアン: 約10°） */
 const ROTATION_UNLOCK_RAD = (10 * Math.PI) / 180;
 
