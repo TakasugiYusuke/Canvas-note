@@ -2,7 +2,9 @@ import type {
   BackgroundPattern,
   BackgroundSettings,
   BackgroundTheme,
+  CoverPattern,
   Notebook,
+  NotebookCover,
   NotebookMode,
 } from '../types/note';
 import { getThemeTokens, resolveInkColor } from './theme';
@@ -13,6 +15,7 @@ export interface HomeViewCallbacks {
     title: string;
     mode: NotebookMode;
     background: BackgroundSettings;
+    cover: NotebookCover;
   }) => void;
   onRenameNotebook: (id: string, nextTitle: string) => void;
   onDeleteNotebook: (id: string) => void;
@@ -36,6 +39,22 @@ const THEME_LABELS: Record<BackgroundTheme, string> = {
   cream: 'クリーム',
   dark: 'ダーク',
 };
+
+const COVER_COLORS = [
+  { label: 'ネイビー', value: '#1e293b' },
+  { label: 'ブルー', value: '#1d4ed8' },
+  { label: 'ティール', value: '#0f766e' },
+  { label: 'アンバー', value: '#b45309' },
+  { label: 'ローズ', value: '#9f1239' },
+  { label: 'ストーン', value: '#57534e' },
+] as const;
+
+const COVER_PATTERNS: { id: CoverPattern; label: string }[] = [
+  { id: 'band', label: '帯' },
+  { id: 'solid', label: '無地' },
+  { id: 'grid', label: '方眼' },
+  { id: 'minimal', label: '枠' },
+];
 
 function escapeHtml(text: string): string {
   return text
@@ -61,7 +80,6 @@ function formatRelativeTime(ms: number): string {
   });
 }
 
-/** ノート用紙の背景パターンCSSを生成する（プレビュー用） */
 function buildPaperPreviewStyle(bg: BackgroundSettings): string {
   const tokens = getThemeTokens(bg.theme);
   const size = 16;
@@ -78,7 +96,44 @@ function buildPaperPreviewStyle(bg: BackgroundSettings): string {
   return `background-color: ${tokens.canvasBg};`;
 }
 
-/** 最初のページのストロークから軽量なミニSVGサムネイルを生成する */
+/** ノート表紙プレビューHTMLを生成（Goodnotes風の背表紙＋表紙デザイン） */
+function renderCoverPreviewHtml(cover: NotebookCover, title: string, pageCount: number): string {
+  const gridOverlay =
+    cover.pattern === 'grid'
+      ? 'background-image: linear-gradient(to right, rgba(255,255,255,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.12) 1px, transparent 1px); background-size: 16px 16px;'
+      : '';
+
+  const innerDesign =
+    cover.pattern === 'band'
+      ? `
+        <div class="absolute inset-x-0 top-1/2 -translate-y-1/2 bg-white/95 px-4 py-2.5 shadow-xs">
+          <div class="text-sm font-semibold text-slate-900 truncate">${escapeHtml(title)}</div>
+          <div class="text-xs text-slate-500 mt-0.5 tabular-nums">${pageCount}ページ</div>
+        </div>
+      `
+      : cover.pattern === 'minimal'
+        ? `
+          <div class="absolute inset-3.5 left-5 border border-white/40 rounded-md p-3 flex flex-col justify-between">
+            <div class="text-sm font-semibold text-white line-clamp-2">${escapeHtml(title)}</div>
+            <div class="text-xs text-white/75 tabular-nums">${pageCount}ページ</div>
+          </div>
+        `
+        : `
+          <div class="absolute inset-0 pl-6 pr-4 py-4 flex flex-col justify-between">
+            <div class="text-sm font-semibold text-white line-clamp-2">${escapeHtml(title)}</div>
+            <div class="text-xs text-white/75 tabular-nums">${pageCount}ページ</div>
+          </div>
+        `;
+
+  return `
+    <div class="absolute inset-0" style="background-color: ${cover.color}; ${gridOverlay}">
+      <!-- 背表紙ライン -->
+      <div class="absolute inset-y-0 left-0 w-3 bg-black/20 border-r border-white/15"></div>
+      ${innerDesign}
+    </div>
+  `;
+}
+
 function buildStrokePreviewSvg(notebook: Notebook): string {
   const firstPage = notebook.pages[0];
   if (!firstPage || firstPage.strokes.length === 0) {
@@ -112,7 +167,6 @@ function buildStrokePreviewSvg(notebook: Notebook): string {
     .map((stroke) => {
       if (stroke.points.length === 0) return '';
       const color = resolveInkColor(stroke.color, notebook.background.theme);
-      // プレビュー用に間引いて軽量化
       const step = stroke.points.length > 60 ? Math.ceil(stroke.points.length / 40) : 1;
       const coords: string[] = [];
       for (let i = 0; i < stroke.points.length; i += step) {
@@ -131,7 +185,7 @@ function buildStrokePreviewSvg(notebook: Notebook): string {
 
 /**
  * ホーム画面（ノートライブラリビュー）
- * 開いた瞬間にノート一覧と新規作成へアクセスできるワークスペース型UX。
+ * 表紙ありノート（表紙デザイン表示）と無限キャンバス（中身サムネイル表示）を統一管理。
  */
 export class HomeView {
   private readonly container: HTMLElement;
@@ -140,9 +194,12 @@ export class HomeView {
 
   private isCreateModalOpen = false;
   private draftTitle = '';
-  private draftMode: NotebookMode = 'infinite';
+  private draftMode: NotebookMode = 'paged';
   private draftTheme: BackgroundTheme = 'white';
   private draftPattern: BackgroundPattern = 'grid';
+  private draftCoverEnabled = true;
+  private draftCoverColor: string = COVER_COLORS[0].value;
+  private draftCoverPattern: CoverPattern = 'band';
 
   private deletingId: string | null = null;
   private renamingId: string | null = null;
@@ -183,9 +240,12 @@ export class HomeView {
   private openCreateModal(): void {
     this.isCreateModalOpen = true;
     this.draftTitle = '';
-    this.draftMode = 'infinite';
+    this.draftMode = 'paged';
     this.draftTheme = 'white';
     this.draftPattern = 'grid';
+    this.draftCoverEnabled = true;
+    this.draftCoverColor = COVER_COLORS[0].value;
+    this.draftCoverPattern = 'band';
     this.render();
     const input = this.container.querySelector<HTMLInputElement>('[data-draft-title]');
     input?.focus();
@@ -201,7 +261,6 @@ export class HomeView {
 
     this.container.innerHTML = `
       <div class="min-h-full flex flex-col" style="background-color: var(--home-bg); color: var(--home-text);">
-        <!-- 1行コンパクトヘッダー -->
         <header class="sticky top-0 z-20 border-b backdrop-blur-md" style="background-color: rgba(246, 247, 249, 0.88); border-color: var(--home-border);">
           <div class="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
             <div class="flex items-center gap-2.5 shrink-0">
@@ -246,18 +305,16 @@ export class HomeView {
           </div>
         </header>
 
-        <!-- メインワークスペース -->
         <main class="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
           <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
             <h1 class="text-xl font-semibold tracking-tight text-slate-900">すべてのノート</h1>
 
             <div class="flex items-center gap-4">
-              <!-- セグメントフィルタ -->
               <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70" role="tablist" aria-label="ノート種別で絞り込み">
-                ${(['all', 'infinite', 'paged'] as const)
+                ${(['all', 'paged', 'infinite'] as const)
                   .map((mode) => {
                     const label =
-                      mode === 'all' ? 'すべて' : mode === 'infinite' ? '無限' : 'ページ型';
+                      mode === 'all' ? 'すべて' : mode === 'paged' ? 'ノート' : '無限キャンバス';
                     const active = this.state.filterMode === mode;
                     return `
                       <button
@@ -309,7 +366,7 @@ export class HomeView {
           ${
             isSearching
               ? '検索条件やフィルタを変更して確認してください。'
-              : '右上の「新しいノート」から最初のキャンバスを作成しましょう。'
+              : '右上の「新しいノート」から最初のノートを作成しましょう。'
           }
         </p>
       </div>
@@ -318,15 +375,15 @@ export class HomeView {
 
   private renderNotebookCard(notebook: Notebook): string {
     const strokeCount = notebook.pages.reduce((sum, p) => sum + p.strokes.length, 0);
-    const previewStyle = buildPaperPreviewStyle(notebook.background);
-    const previewSvg = buildStrokePreviewSvg(notebook);
-    const isDarkPaper = notebook.background.theme === 'dark';
+    const hasCover = Boolean(notebook.cover?.enabled);
+    const previewStyle = hasCover ? '' : buildPaperPreviewStyle(notebook.background);
+    const previewSvg = hasCover ? '' : buildStrokePreviewSvg(notebook);
+    const isDarkHeader = hasCover || notebook.background.theme === 'dark';
     const isDeleting = this.deletingId === notebook.id;
     const isRenaming = this.renamingId === notebook.id;
 
     return `
       <article class="cn-card group relative rounded-xl bg-white border border-slate-200/80 overflow-hidden flex flex-col">
-        <!-- 用紙＋ストロークサムネイル -->
         <button
           type="button"
           data-open-id="${notebook.id}"
@@ -335,15 +392,16 @@ export class HomeView {
           aria-label="${escapeHtml(notebook.title)} を開く"
         >
           ${
-            previewSvg
-              ? `<div class="absolute inset-2 pointer-events-none">${previewSvg}</div>`
-              : `<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <span class="text-sm ${isDarkPaper ? 'text-slate-500' : 'text-slate-400/80'}">白紙</span>
-                </div>`
+            hasCover && notebook.cover
+              ? renderCoverPreviewHtml(notebook.cover, notebook.title, notebook.pages.length)
+              : previewSvg
+                ? `<div class="absolute inset-2 pointer-events-none">${previewSvg}</div>`
+                : `<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <span class="text-sm ${notebook.background.theme === 'dark' ? 'text-slate-500' : 'text-slate-400/80'}">白紙</span>
+                  </div>`
           }
         </button>
 
-        <!-- カード操作ボタン（ホバーまたはフォーカス時に表示） -->
         <div class="absolute top-2 right-2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity duration-150">
           <button
             type="button"
@@ -351,8 +409,8 @@ export class HomeView {
             title="タイトルを変更"
             aria-label="タイトルを変更"
             class="cn-btn w-7 h-7 rounded-md flex items-center justify-center ${
-              isDarkPaper
-                ? 'bg-slate-900/80 text-slate-200 hover:bg-slate-800'
+              isDarkHeader
+                ? 'bg-slate-900/75 text-slate-100 hover:bg-slate-900'
                 : 'bg-white/90 text-slate-600 hover:text-slate-900 hover:bg-white shadow-sm'
             }"
           >
@@ -367,8 +425,8 @@ export class HomeView {
             title="ノートを削除"
             aria-label="ノートを削除"
             class="cn-btn w-7 h-7 rounded-md flex items-center justify-center ${
-              isDarkPaper
-                ? 'bg-slate-900/80 text-slate-200 hover:text-red-400 hover:bg-slate-800'
+              isDarkHeader
+                ? 'bg-slate-900/75 text-slate-100 hover:text-red-400 hover:bg-slate-900'
                 : 'bg-white/90 text-slate-600 hover:text-red-600 hover:bg-white shadow-sm'
             }"
           >
@@ -381,7 +439,6 @@ export class HomeView {
           </button>
         </div>
 
-        <!-- メタ情報エリア -->
         <div class="p-3.5 flex-1 flex flex-col justify-between gap-1.5">
           ${
             isRenaming
@@ -431,7 +488,7 @@ export class HomeView {
               `
               : `
                 <div class="text-sm text-slate-500 flex items-center justify-between gap-2 tabular-nums">
-                  <span class="truncate">${notebook.mode === 'infinite' ? '無限' : 'ページ型'} · ${PATTERN_LABELS[notebook.background.pattern]}</span>
+                  <span class="truncate">${notebook.mode === 'paged' ? `ノート · ${notebook.pages.length}P` : '無限'} · ${PATTERN_LABELS[notebook.background.pattern]}</span>
                   <span class="shrink-0">${strokeCount > 0 ? `${strokeCount}画 · ` : ''}${formatRelativeTime(notebook.updatedAt)}</span>
                 </div>
               `
@@ -447,39 +504,45 @@ export class HomeView {
       pattern: this.draftPattern,
       gridSize: 32,
     };
-    const previewStyle = buildPaperPreviewStyle(previewBg);
+    const previewCover: NotebookCover = {
+      enabled: this.draftCoverEnabled,
+      color: this.draftCoverColor,
+      pattern: this.draftCoverPattern,
+    };
+    const previewTitle = this.draftTitle.trim() || '無題のノート';
 
     return `
       <div class="fixed inset-0 z-40 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-xs" data-modal-backdrop>
         <div
-          class="cn-popover w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+          class="cn-popover w-full max-w-md max-h-[90dvh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-modal-title"
         >
-          <div class="px-5 pt-5 pb-4 flex items-center justify-between border-b border-slate-100">
+          <div class="px-5 pt-4 pb-3.5 flex items-center justify-between border-b border-slate-100 shrink-0">
             <h2 id="create-modal-title" class="text-base font-semibold text-slate-900">新しいノートを作成</h2>
             <button
               type="button"
               data-close-create
               aria-label="閉じる"
               class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
-              </svg>
-            </button>
+            >✕</button>
           </div>
 
-          <form data-create-form class="p-5 space-y-5">
-            <!-- ライブ用紙プレビュー -->
-            <div class="h-28 rounded-xl border border-slate-200 overflow-hidden relative" style="${previewStyle}">
-              <div class="absolute bottom-2.5 right-3 text-sm font-medium ${
-                this.draftTheme === 'dark' ? 'text-slate-300' : 'text-slate-600'
-              }">
-                ${THEME_LABELS[this.draftTheme]} · ${PATTERN_LABELS[this.draftPattern]}
-              </div>
+          <form data-create-form class="p-5 space-y-4 overflow-y-auto">
+            <!-- ライブプレビュー（表紙ありなら表紙、なしなら用紙） -->
+            <div class="h-28 rounded-xl border border-slate-200 overflow-hidden relative" style="${
+              this.draftCoverEnabled ? '' : buildPaperPreviewStyle(previewBg)
+            }">
+              ${
+                this.draftCoverEnabled
+                  ? renderCoverPreviewHtml(previewCover, previewTitle, 1)
+                  : `<div class="absolute bottom-2.5 right-3 text-sm font-medium ${
+                      this.draftTheme === 'dark' ? 'text-slate-300' : 'text-slate-600'
+                    }">
+                      ${THEME_LABELS[this.draftTheme]} · ${PATTERN_LABELS[this.draftPattern]}
+                    </div>`
+              }
             </div>
 
             <!-- タイトル -->
@@ -495,11 +558,11 @@ export class HomeView {
               />
             </div>
 
-            <!-- キャンバス形式 -->
+            <!-- 形式 -->
             <div class="space-y-1.5">
-              <span class="block text-sm font-medium text-slate-700">キャンバス形式</span>
+              <span class="block text-sm font-medium text-slate-700">形式</span>
               <div class="grid grid-cols-2 p-1 rounded-lg bg-slate-100">
-                ${(['infinite', 'paged'] as const)
+                ${(['paged', 'infinite'] as const)
                   .map((mode) => {
                     const active = this.draftMode === mode;
                     return `
@@ -510,12 +573,64 @@ export class HomeView {
                           active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                         }"
                       >
-                        ${mode === 'infinite' ? '無限キャンバス' : 'ページ型 (A4)'}
+                        ${mode === 'paged' ? 'ノート（複数ページ）' : '無限キャンバス'}
                       </button>
                     `;
                   })
                   .join('')}
               </div>
+            </div>
+
+            <!-- 表紙デザイン -->
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-medium text-slate-700">表紙</span>
+                <button
+                  type="button"
+                  data-draft-toggle-cover
+                  class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border ${
+                    this.draftCoverEnabled
+                      ? 'bg-slate-900 text-white border-transparent'
+                      : 'bg-white text-slate-600 border-slate-300'
+                  }"
+                >${this.draftCoverEnabled ? '表紙あり' : '表紙なし'}</button>
+              </div>
+              ${
+                this.draftCoverEnabled
+                  ? `
+                    <div class="flex items-center justify-between gap-2">
+                      ${COVER_COLORS.map((c) => {
+                        const active = this.draftCoverColor === c.value;
+                        return `
+                          <button
+                            type="button"
+                            data-draft-cover-color="${c.value}"
+                            title="${c.label}"
+                            class="cn-btn w-8 h-8 rounded-full border border-slate-200 ${
+                              active ? 'ring-2 ring-offset-1 ring-blue-600 scale-105' : ''
+                            }"
+                            style="background-color: ${c.value};"
+                          ></button>
+                        `;
+                      }).join('')}
+                    </div>
+                    <div class="grid grid-cols-4 p-1 rounded-lg bg-slate-100">
+                      ${COVER_PATTERNS.map((pt) => {
+                        const active = this.draftCoverPattern === pt.id;
+                        return `
+                          <button
+                            type="button"
+                            data-draft-cover-pattern="${pt.id}"
+                            class="cn-btn py-1 text-xs font-medium rounded-md ${
+                              active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                            }"
+                          >${pt.label}</button>
+                        `;
+                      }).join('')}
+                    </div>
+                  `
+                  : ''
+              }
             </div>
 
             <!-- 用紙テーマ -->
@@ -573,15 +688,11 @@ export class HomeView {
                 type="button"
                 data-close-create
                 class="cn-btn h-10 px-4 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
-              >
-                キャンセル
-              </button>
+              >キャンセル</button>
               <button
                 type="submit"
                 class="cn-btn h-10 px-5 rounded-lg text-sm font-medium bg-slate-900 text-white hover:bg-slate-800"
-              >
-                作成して開く
-              </button>
+              >作成して開く</button>
             </div>
           </form>
         </div>
@@ -590,7 +701,6 @@ export class HomeView {
   }
 
   private bindEvents(): void {
-    // 検索入力
     const searchInput = this.container.querySelector<HTMLInputElement>('[data-search-input]');
     if (searchInput) {
       searchInput.addEventListener('input', () => {
@@ -605,16 +715,13 @@ export class HomeView {
       });
     }
 
-    // モードフィルタ
     this.container.querySelectorAll<HTMLButtonElement>('[data-filter-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.filterMode as 'all' | NotebookMode;
-        this.state.filterMode = mode;
+        this.state.filterMode = btn.dataset.filterMode as 'all' | NotebookMode;
         this.render();
       });
     });
 
-    // ノートを開く
     this.container.querySelectorAll<HTMLButtonElement>('[data-open-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.openId;
@@ -622,7 +729,6 @@ export class HomeView {
       });
     });
 
-    // タイトル変更開始
     this.container.querySelectorAll<HTMLButtonElement>('[data-start-rename]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -637,7 +743,6 @@ export class HomeView {
       });
     });
 
-    // タイトル変更確定
     this.container.querySelectorAll<HTMLFormElement>('[data-rename-form]').forEach((form) => {
       form.addEventListener('submit', (e) => {
         e.preventDefault();
@@ -653,7 +758,6 @@ export class HomeView {
       });
     });
 
-    // 削除確認
     this.container.querySelectorAll<HTMLButtonElement>('[data-ask-delete]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -678,9 +782,9 @@ export class HomeView {
       });
     });
 
-    // 新規作成モーダル
-    const openCreateBtn = this.container.querySelector<HTMLButtonElement>('[data-open-create]');
-    openCreateBtn?.addEventListener('click', () => this.openCreateModal());
+    this.container.querySelector<HTMLButtonElement>('[data-open-create]')?.addEventListener('click', () =>
+      this.openCreateModal(),
+    );
 
     this.container.querySelectorAll<HTMLButtonElement>('[data-close-create]').forEach((btn) => {
       btn.addEventListener('click', () => this.closeCreateModal());
@@ -699,6 +803,26 @@ export class HomeView {
     this.container.querySelectorAll<HTMLButtonElement>('[data-draft-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.draftMode = btn.dataset.draftMode as NotebookMode;
+        this.draftCoverEnabled = this.draftMode === 'paged';
+        this.render();
+      });
+    });
+
+    this.container.querySelector<HTMLButtonElement>('[data-draft-toggle-cover]')?.addEventListener('click', () => {
+      this.draftCoverEnabled = !this.draftCoverEnabled;
+      this.render();
+    });
+
+    this.container.querySelectorAll<HTMLButtonElement>('[data-draft-cover-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.draftCoverColor = btn.dataset.draftCoverColor || COVER_COLORS[0].value;
+        this.render();
+      });
+    });
+
+    this.container.querySelectorAll<HTMLButtonElement>('[data-draft-cover-pattern]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.draftCoverPattern = btn.dataset.draftCoverPattern as CoverPattern;
         this.render();
       });
     });
@@ -720,9 +844,7 @@ export class HomeView {
     const createForm = this.container.querySelector<HTMLFormElement>('[data-create-form]');
     createForm?.addEventListener('submit', (e) => {
       e.preventDefault();
-      const title =
-        this.draftTitle.trim() ||
-        `無題のノート ${this.state.notebooks.length + 1}`;
+      const title = this.draftTitle.trim() || `無題のノート ${this.state.notebooks.length + 1}`;
       const options = {
         title,
         mode: this.draftMode,
@@ -730,6 +852,11 @@ export class HomeView {
           theme: this.draftTheme,
           pattern: this.draftPattern,
           gridSize: 32,
+        },
+        cover: {
+          enabled: this.draftCoverEnabled,
+          color: this.draftCoverColor,
+          pattern: this.draftCoverPattern,
         },
       };
       this.isCreateModalOpen = false;

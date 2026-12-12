@@ -137,27 +137,6 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
       ctx.restore();
     },
   },
-
-  pencil: {
-    id: 'pencil',
-    label: 'えんぴつ',
-    defaultWidth: 3.5,
-    defaultOpacity: 0.78,
-    pressureSensitive: true,
-    iconSvg:
-      '<path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>',
-    render(ctx, stroke, theme) {
-      const color = resolveInkColor(stroke.color, theme);
-      ctx.save();
-      ctx.globalAlpha = stroke.opacity * 0.82;
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      drawPressureSensitive(ctx, stroke);
-      ctx.restore();
-    },
-  },
 };
 
 export const PEN_LIST: PenDefinition[] = Object.values(PEN_REGISTRY);

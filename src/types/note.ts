@@ -17,9 +17,20 @@ export type BackgroundTheme = 'white' | 'cream' | 'dark';
 /** 背景パターン */
 export type BackgroundPattern = 'blank' | 'grid' | 'dot' | 'ruled';
 
-/** ペン種ID（PEN_REGISTRY での拡張を許容しつつ初期4種を補完） */
-export type BuiltinPenId = 'millipen' | 'highlighter' | 'dashed' | 'pencil';
+/** ペン種ID（PEN_REGISTRY での拡張を許容しつつ初期3種を補完） */
+export type BuiltinPenId = 'millipen' | 'highlighter' | 'dashed';
 export type PenId = BuiltinPenId | (string & {});
+
+/** ノート表紙の柄パターン */
+export type CoverPattern = 'solid' | 'grid' | 'band' | 'minimal';
+
+/** ノート表紙設定（A方式: ホームで表紙表示し、開くと即1ページ目から筆記可能） */
+export interface NotebookCover {
+  enabled: boolean;
+  /** 表紙ベースカラー（CSSカラー） */
+  color: string;
+  pattern: CoverPattern;
+}
 
 /** ページサイズプリセット（無限キャンバス時は 'infinite'） */
 export type PageSizePreset = 'infinite' | 'a4' | 'b5' | 'letter' | 'custom';
@@ -123,6 +134,8 @@ export interface Notebook {
   title: string;
   mode: NotebookMode;
   background: BackgroundSettings;
+  /** 表紙デザイン設定（省略時は表紙なし扱い） */
+  cover?: NotebookCover;
   pages: Page[];
   activePageId: string;
   createdAt: number;
@@ -212,11 +225,20 @@ export function createEmptyPage(order = 0, mode: NotebookMode = 'infinite'): Pag
   };
 }
 
+export function createDefaultCover(mode: NotebookMode): NotebookCover {
+  return {
+    enabled: mode === 'paged',
+    color: '#1e293b',
+    pattern: 'band',
+  };
+}
+
 /** 新規ノートを生成する */
 export function createEmptyNotebook(options?: {
   title?: string;
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
+  cover?: NotebookCover;
 }): Notebook {
   const now = Date.now();
   const mode: NotebookMode = options?.mode ?? 'infinite';
@@ -232,6 +254,7 @@ export function createEmptyNotebook(options?: {
       pattern: options?.background?.pattern ?? defaultBg.pattern,
       gridSize: options?.background?.gridSize ?? defaultBg.gridSize,
     },
+    cover: options?.cover ?? createDefaultCover(mode),
     pages: [firstPage],
     activePageId: firstPage.id,
     createdAt: now,

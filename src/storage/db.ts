@@ -4,6 +4,7 @@ import {
   toNotebookSummary,
   type BackgroundSettings,
   type Notebook,
+  type NotebookCover,
   type NotebookMode,
   type NotebookSummary,
 } from '../types/note';
@@ -86,6 +87,7 @@ export async function createNotebook(options?: {
   title?: string;
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
+  cover?: NotebookCover;
 }): Promise<Notebook> {
   const notebook = createEmptyNotebook(options);
   await db.notebooks.put(notebook);

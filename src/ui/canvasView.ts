@@ -22,12 +22,15 @@ import {
 } from '../tools/lasso';
 import {
   computeStrokeBBox,
+  createDefaultCover,
+  createEmptyPage,
   generateId,
   type BBox,
   type BackgroundPattern,
   type BackgroundTheme,
   type BuiltinPenId,
   type CameraState,
+  type CoverPattern,
   type Notebook,
   type Page,
   type Stroke,
@@ -41,7 +44,7 @@ export interface CanvasViewCallbacks {
 
 export type DockEdge = 'top' | 'bottom' | 'left' | 'right';
 type ToolMode = 'pen' | 'eraser' | 'lasso' | 'hand';
-type PopoverKind = 'none' | 'pen' | 'eraser' | 'bg';
+type PopoverKind = 'none' | 'pen' | 'stabilizer' | 'eraser' | 'bg';
 type LassoInteraction = 'none' | 'drawing' | 'moving' | 'scaling';
 
 const STORAGE_DOCK_KEY = 'canvasnote:toolbarDock';
@@ -56,6 +59,31 @@ const PEN_COLORS = [
   { id: 'green', label: '緑', value: '#16a34a' },
   { id: 'orange', label: 'オレンジ', value: '#f97316' },
 ] as const;
+
+/** 手ブレ補正 5段階プリセット */
+const STABILIZER_PRESETS = [
+  { label: 'オフ', value: 0, desc: '補正なし・最速追従' },
+  { label: '弱', value: 25, desc: 'わずかな揺れを軽減' },
+  { label: '標準', value: 50, desc: 'バランス重視' },
+  { label: '強', value: 70, desc: 'きれいな曲線向け' },
+  { label: '最強', value: 90, desc: '定規・図解向け' },
+] as const;
+
+const COVER_COLORS = [
+  { label: 'ネイビー', value: '#1e293b' },
+  { label: 'ブルー', value: '#1d4ed8' },
+  { label: 'ティール', value: '#0f766e' },
+  { label: 'アンバー', value: '#b45309' },
+  { label: 'ローズ', value: '#9f1239' },
+  { label: 'ストーン', value: '#57534e' },
+] as const;
+
+const COVER_PATTERNS: { id: CoverPattern; label: string }[] = [
+  { id: 'band', label: '帯' },
+  { id: 'solid', label: '無地' },
+  { id: 'grid', label: '方眼' },
+  { id: 'minimal', label: '枠' },
+];
 
 const THEME_OPTIONS: { id: BackgroundTheme; label: string }[] = [
   { id: 'white', label: '白' },
@@ -77,6 +105,19 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function getStabilizerPresetLabel(value: number): string {
+  let closest: (typeof STABILIZER_PRESETS)[number] = STABILIZER_PRESETS[2];
+  let minDiff = Infinity;
+  for (const p of STABILIZER_PRESETS) {
+    const d = Math.abs(p.value - value);
+    if (d < minDiff) {
+      minDiff = d;
+      closest = p;
+    }
+  }
+  return closest.label;
 }
 
 function loadSavedDock(): DockEdge {
@@ -121,11 +162,50 @@ function loadSavedMultiTap(): boolean {
   return false;
 }
 
+/** ページサムネイル用のミニSVG生成 */
+function buildPageMiniSvg(page: Page, theme: BackgroundTheme): string {
+  if (page.strokes.length === 0) return '';
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const strokes = page.strokes.slice(0, 60);
+  for (const s of strokes) {
+    if (s.bbox.minX < minX) minX = s.bbox.minX;
+    if (s.bbox.minY < minY) minY = s.bbox.minY;
+    if (s.bbox.maxX > maxX) maxX = s.bbox.maxX;
+    if (s.bbox.maxY > maxY) maxY = s.bbox.maxY;
+  }
+  if (!Number.isFinite(minX)) return '';
+
+  const vbX = page.width ? 0 : minX - 24;
+  const vbY = page.height ? 0 : minY - 24;
+  const vbW = page.width ?? Math.max(160, maxX - minX + 48);
+  const vbH = page.height ?? Math.max(120, maxY - minY + 48);
+
+  const paths = strokes
+    .map((s) => {
+      if (s.points.length === 0) return '';
+      const color = resolveInkColor(s.color, theme);
+      const step = s.points.length > 50 ? Math.ceil(s.points.length / 35) : 1;
+      const d: string[] = [];
+      for (let i = 0; i < s.points.length; i += step) {
+        d.push(`${i === 0 ? 'M' : 'L'}${s.points[i].x.toFixed(1)},${s.points[i].y.toFixed(1)}`);
+      }
+      const last = s.points[s.points.length - 1];
+      d.push(`L${last.x.toFixed(1)},${last.y.toFixed(1)}`);
+      return `<path d="${d.join(' ')}" fill="none" stroke="${color}" stroke-width="${Math.max(2, s.width * 1.2).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${s.opacity}" />`;
+    })
+    .join('');
+
+  return `<svg viewBox="${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}" class="w-full h-full" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
+}
+
 /**
- * キャンバス画面UIシェル（Task 2〜4 統合）
- * - 4辺可動ツールバー（上・下・左・右ドラッグドック、縦横自動切替、Safari誤ズーム抑止）
- * - ペン（手ブレ補正 0%〜90%）/ ピクセル消しゴム / 投げ縄選択 / 手のひら移動
- * - 本格 Undo / Redo 履歴スタック（最大50回、キーボード＋ボタン＋任意2本指/3本指タップ）
+ * キャンバス画面UIシェル
+ * - 左上固定ナビピル（ホームへ戻る・タイトル・ページ切替/追加・ページ一覧）
+ * - 4辺可動ツールバー（ペン再タップで3種切替、手ブレ補正は5段階プリセット、ピクセル消しゴム、投げ縄、Undo/Redo）
+ * - Goodnotes 風 複数ページサムネイル管理モーダル
  */
 export class CanvasView {
   private readonly container: HTMLElement;
@@ -146,10 +226,8 @@ export class CanvasView {
   private readonly history = new HistoryManager();
   private readonly eraserSession = new PixelEraserSession();
 
-  // 消しゴムカーソル表示位置
   private eraserCursor: { x: number; y: number; radius: number } | null = null;
 
-  // 投げ縄選択状態
   private lassoInteraction: LassoInteraction = 'none';
   private lassoPath: Point2D[] = [];
   private selectedStrokeIds = new Set<string>();
@@ -157,17 +235,13 @@ export class CanvasView {
   private lassoBeforeStrokes: Stroke[] | null = null;
   private lassoInitialBounds: BBox | null = null;
 
-  /** スタイラス専用モード（初期ON：ペンで描画、指でパン＆ピンチ） */
   private stylusOnly = true;
-  /** 2本指/3本指タップUndo/Redo（Task 4 決定 3: B — 初期OFF） */
   private multiFingerTapUndo = loadSavedMultiTap();
-  /** 4辺ドック位置 */
   private dockEdge: DockEdge = loadSavedDock();
-  /** 開いているポップオーバー */
   private activePopover: PopoverKind = 'none';
+  private pagesModalOpen = false;
   private saveStatus: 'idle' | 'saving' | 'saved' | 'error' = 'saved';
 
-  // ツールバードラッグ状態
   private draggingToolbarPointerId: number | null = null;
   private previewDockEdge: DockEdge | null = null;
 
@@ -175,9 +249,11 @@ export class CanvasView {
   private stageEl!: HTMLElement;
   private staticCanvas!: HTMLCanvasElement;
   private liveCanvas!: HTMLCanvasElement;
+  private navPillEl!: HTMLElement;
   private toolbarEl!: HTMLElement;
   private popoverEl!: HTMLElement;
   private selectionBarEl!: HTMLElement;
+  private pagesModalEl!: HTMLElement;
   private dockGuideEl!: HTMLElement;
   private zoomLabelEl: HTMLElement | null = null;
   private rotationBtnEl: HTMLButtonElement | null = null;
@@ -216,11 +292,13 @@ export class CanvasView {
     this.container.innerHTML = '';
   }
 
+  private getActivePageIndex(): number {
+    const idx = this.notebook.pages.findIndex((p) => p.id === this.notebook.activePageId);
+    return idx >= 0 ? idx : 0;
+  }
+
   private getActivePage(): Page {
-    return (
-      this.notebook.pages.find((p) => p.id === this.notebook.activePageId) ??
-      this.notebook.pages[0]
-    );
+    return this.notebook.pages[this.getActivePageIndex()] ?? this.notebook.pages[0];
   }
 
   private isVerticalDock(): boolean {
@@ -267,14 +345,22 @@ export class CanvasView {
           class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
         ></div>
 
-        <!-- 4辺可動フローティングツールバー -->
+        <!-- 常に左上固定：ホームへ戻る・タイトル・ページ操作ピル（Undo/Redoと完全分離） -->
+        <nav
+          data-nav-pill
+          aria-label="ノートナビゲーション"
+          class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-sm flex items-center gap-1.5 px-2 h-11"
+          style="top: calc(12px + env(safe-area-inset-top, 0px)); left: calc(12px + env(safe-area-inset-left, 0px)); background-color: var(--cn-surface); border-color: var(--cn-border);"
+        ></nav>
+
+        <!-- 4辺可動フローティング描画ツールバー -->
         <header
           data-toolbar
           class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-md"
           style="background-color: var(--cn-surface); border-color: var(--cn-border);"
         ></header>
 
-        <!-- ポップオーバー（ペン＆手ブレ補正 / 消しゴムサイズ / 用紙設定） -->
+        <!-- ポップオーバー（ペン設定 / 5段階手ブレ補正 / 消しゴムサイズ / 用紙・表紙・設定） -->
         <div
           data-popover
           class="hidden cn-popover no-touch-zoom absolute z-30 w-72 rounded-2xl border p-4 shadow-xl space-y-4"
@@ -287,6 +373,9 @@ export class CanvasView {
           class="hidden cn-popover no-touch-zoom absolute z-30 rounded-xl border px-2 py-1.5 shadow-lg flex items-center gap-1.5"
           style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
         ></div>
+
+        <!-- 複数ページサムネイル一覧モーダル -->
+        <div data-pages-modal class="hidden fixed inset-0 z-40"></div>
       </div>
     `;
 
@@ -294,19 +383,21 @@ export class CanvasView {
     this.stageEl = this.container.querySelector<HTMLElement>('[data-canvas-stage]')!;
     this.staticCanvas = this.container.querySelector<HTMLCanvasElement>('[data-static-canvas]')!;
     this.liveCanvas = this.container.querySelector<HTMLCanvasElement>('[data-live-canvas]')!;
+    this.navPillEl = this.container.querySelector<HTMLElement>('[data-nav-pill]')!;
     this.toolbarEl = this.container.querySelector<HTMLElement>('[data-toolbar]')!;
     this.popoverEl = this.container.querySelector<HTMLElement>('[data-popover]')!;
     this.selectionBarEl = this.container.querySelector<HTMLElement>('[data-selection-bar]')!;
+    this.pagesModalEl = this.container.querySelector<HTMLElement>('[data-pages-modal]')!;
     this.dockGuideEl = this.container.querySelector<HTMLElement>('[data-dock-guide]')!;
 
-    // UI上の Safari ピンチ誤ズーム抑止
     const prevent = (e: Event) => e.preventDefault();
-    for (const el of [this.toolbarEl, this.popoverEl, this.selectionBarEl]) {
+    for (const el of [this.navPillEl, this.toolbarEl, this.popoverEl, this.selectionBarEl]) {
       el.addEventListener('gesturestart', prevent, { passive: false });
       el.addEventListener('gesturechange', prevent, { passive: false });
     }
 
     applyThemeVars(this.rootEl, this.notebook.background.theme);
+    this.renderNavPill();
     this.renderToolbar();
     this.renderPopover();
     this.renderSelectionBar();
@@ -314,21 +405,11 @@ export class CanvasView {
 
   private initEngine(): void {
     this.renderer = new CanvasRenderer(this.staticCanvas, this.liveCanvas);
+    this.syncCameraForActivePage();
 
-    const page = this.getActivePage();
     const rect = this.stageEl.getBoundingClientRect();
-    if (
-      page.sizePreset !== 'infinite' &&
-      page.camera.x === 0 &&
-      page.camera.y === 0 &&
-      page.camera.zoom === 1 &&
-      rect.width > 0
-    ) {
-      this.camera = createCenteredCamera(page, rect.width, rect.height);
-    }
-
     this.renderer.resize(rect.width || window.innerWidth, rect.height || window.innerHeight);
-    this.renderer.requestStaticRender(page, this.notebook.background, this.camera);
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
     this.renderer.flush();
     this.updateZoomLabel();
 
@@ -383,6 +464,148 @@ export class CanvasView {
         multiFingerTapUndo: this.multiFingerTapUndo,
       },
     );
+  }
+
+  private syncCameraForActivePage(): void {
+    const page = this.getActivePage();
+    const rect = this.stageEl.getBoundingClientRect();
+    if (
+      page.sizePreset !== 'infinite' &&
+      page.camera.x === 0 &&
+      page.camera.y === 0 &&
+      page.camera.zoom === 1 &&
+      (page.camera.rotation ?? 0) === 0
+    ) {
+      this.camera = createCenteredCamera(
+        page,
+        rect.width || window.innerWidth,
+        rect.height || window.innerHeight,
+      );
+    } else {
+      this.camera = { ...page.camera };
+    }
+  }
+
+  // ---- 複数ページ管理（切替・追加・複製・削除・並び替え） ----
+
+  private switchToPage(pageId: string): void {
+    if (pageId === this.notebook.activePageId) return;
+    if (!this.notebook.pages.some((p) => p.id === pageId)) return;
+
+    this.clearSelection();
+    this.history.clear();
+    this.notebook = {
+      ...this.notebook,
+      activePageId: pageId,
+      updatedAt: Date.now(),
+    };
+    this.syncCameraForActivePage();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.updateZoomLabel();
+    this.renderNavPill();
+    this.renderToolbar();
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private addPageAfterCurrent(): void {
+    const currentIdx = this.getActivePageIndex();
+    const newPage = createEmptyPage(currentIdx + 1, this.notebook.mode);
+    const nextPages = [...this.notebook.pages];
+    nextPages.splice(currentIdx + 1, 0, newPage);
+    const normalized = nextPages.map((p, idx) => ({ ...p, order: idx }));
+
+    this.clearSelection();
+    this.history.clear();
+    this.notebook = {
+      ...this.notebook,
+      pages: normalized,
+      activePageId: newPage.id,
+      updatedAt: Date.now(),
+    };
+    this.syncCameraForActivePage();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.updateZoomLabel();
+    this.renderNavPill();
+    this.renderToolbar();
+    if (this.pagesModalOpen) this.renderPagesModal();
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private duplicatePageById(pageId: string): void {
+    const idx = this.notebook.pages.findIndex((p) => p.id === pageId);
+    if (idx < 0) return;
+    const src = this.notebook.pages[idx];
+    const now = Date.now();
+    const copy: Page = {
+      ...src,
+      id: generateId('page'),
+      strokes: src.strokes.map((s) => ({ ...s, id: generateId('stroke') })),
+      assets: src.assets.map((a) => ({ ...a, id: generateId('asset') })),
+      camera: { ...src.camera },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const nextPages = [...this.notebook.pages];
+    nextPages.splice(idx + 1, 0, copy);
+    this.notebook = {
+      ...this.notebook,
+      pages: nextPages.map((p, i) => ({ ...p, order: i })),
+      activePageId: copy.id,
+      updatedAt: now,
+    };
+    this.history.clear();
+    this.syncCameraForActivePage();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.renderNavPill();
+    this.renderPagesModal();
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private deletePageById(pageId: string): void {
+    if (this.notebook.pages.length <= 1) return;
+    const idx = this.notebook.pages.findIndex((p) => p.id === pageId);
+    if (idx < 0) return;
+    const remaining = this.notebook.pages
+      .filter((p) => p.id !== pageId)
+      .map((p, i) => ({ ...p, order: i }));
+    const nextActiveId =
+      this.notebook.activePageId === pageId
+        ? remaining[Math.min(idx, remaining.length - 1)].id
+        : this.notebook.activePageId;
+
+    this.notebook = {
+      ...this.notebook,
+      pages: remaining,
+      activePageId: nextActiveId,
+      updatedAt: Date.now(),
+    };
+    this.history.clear();
+    this.syncCameraForActivePage();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.renderNavPill();
+    this.renderPagesModal();
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private movePageOrder(pageId: string, delta: -1 | 1): void {
+    const idx = this.notebook.pages.findIndex((p) => p.id === pageId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= this.notebook.pages.length) return;
+    const nextPages = [...this.notebook.pages];
+    const [moved] = nextPages.splice(idx, 1);
+    nextPages.splice(targetIdx, 0, moved);
+    this.notebook = {
+      ...this.notebook,
+      pages: nextPages.map((p, i) => ({ ...p, order: i })),
+      updatedAt: Date.now(),
+    };
+    this.renderNavPill();
+    this.renderPagesModal();
+    this.callbacks.onNotebookChange(this.notebook);
   }
 
   // ---- ツール別のポインタ処理ディスパッチ ----
@@ -550,7 +773,6 @@ export class CanvasView {
         const hy = bounds.maxY + pad;
         const handleHitR = 20 * invZoom;
 
-        // 1. 右下の拡縮ハンドルを掴んだか
         if (Math.hypot(point.x - hx, point.y - hy) <= handleHitR) {
           this.lassoInteraction = 'scaling';
           this.lassoDragStart = point;
@@ -560,7 +782,6 @@ export class CanvasView {
           return;
         }
 
-        // 2. 選択枠の内側を掴んだか（移動）
         if (
           point.x >= bounds.minX - pad &&
           point.x <= bounds.maxX + pad &&
@@ -577,7 +798,6 @@ export class CanvasView {
       }
     }
 
-    // 3. 新規投げ縄を描き始める
     this.selectedStrokeIds.clear();
     this.lassoInteraction = 'drawing';
     this.lassoPath = [{ x: point.x, y: point.y }];
@@ -626,7 +846,6 @@ export class CanvasView {
       const origH = Math.max(12, b.maxY - b.minY);
       const newW = Math.max(12, last.x - origin.x);
       const newH = Math.max(12, last.y - origin.y);
-      // 縦横比を維持した自然な拡縮
       const scale = Math.min(8, Math.max(0.15, Math.max(newW / origW, newH / origH)));
 
       const preview = scaleSelectedStrokes(
@@ -785,11 +1004,8 @@ export class CanvasView {
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
-      if (e.shiftKey) {
-        this.handleRedo();
-      } else {
-        this.handleUndo();
-      }
+      if (e.shiftKey) this.handleRedo();
+      else this.handleUndo();
       return;
     }
 
@@ -806,6 +1022,11 @@ export class CanvasView {
     }
 
     if (e.key === 'Escape') {
+      if (this.pagesModalOpen) {
+        this.pagesModalOpen = false;
+        this.renderPagesModal();
+        return;
+      }
       this.clearSelection();
       if (this.activePopover !== 'none') {
         this.activePopover = 'none';
@@ -826,7 +1047,162 @@ export class CanvasView {
     }
   };
 
-  // ---- レイアウト配置 ----
+  // ---- 左上固定ナビピル描画（常に同じ位置） ----
+
+  private renderNavPill(): void {
+    const pageIdx = this.getActivePageIndex();
+    const totalPages = this.notebook.pages.length;
+    const hasPrev = pageIdx > 0;
+    const hasNext = pageIdx < totalPages - 1;
+
+    this.navPillEl.innerHTML = `
+      <button
+        type="button"
+        data-back-home
+        title="ノート一覧へ戻る"
+        aria-label="ノート一覧へ戻る"
+        class="cn-btn h-8 px-2 rounded-xl flex items-center gap-1.5 text-sm font-medium hover:opacity-80 shrink-0"
+        style="color: var(--cn-text);"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+          <polyline points="9 22 9 12 15 12 15 22"></polyline>
+        </svg>
+        <span class="hidden sm:inline">一覧</span>
+      </button>
+
+      <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
+
+      <input
+        type="text"
+        data-title-input
+        value="${escapeHtml(this.notebook.title)}"
+        aria-label="ノートタイトル"
+        class="min-w-0 w-28 sm:w-40 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
+        style="color: var(--cn-text);"
+      />
+
+      <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
+
+      <!-- ページ切替・一覧・追加 -->
+      <div class="flex items-center gap-0.5 shrink-0">
+        ${
+          totalPages > 1
+            ? `
+              <button
+                type="button"
+                data-prev-page
+                ${hasPrev ? '' : 'disabled'}
+                title="前のページ"
+                aria-label="前のページ"
+                class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasPrev ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+                style="color: var(--cn-text);"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+              </button>
+            `
+            : ''
+        }
+
+        <button
+          type="button"
+          data-open-pages
+          title="ページ一覧を開く"
+          aria-label="ページ一覧"
+          class="cn-btn h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium tabular-nums"
+          style="color: var(--cn-text); background-color: var(--cn-hover);"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+          </svg>
+          <span>${pageIdx + 1}/${totalPages}</span>
+        </button>
+
+        ${
+          totalPages > 1
+            ? `
+              <button
+                type="button"
+                data-next-page
+                ${hasNext ? '' : 'disabled'}
+                title="次のページ"
+                aria-label="次のページ"
+                class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasNext ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+                style="color: var(--cn-text);"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </button>
+            `
+            : ''
+        }
+
+        <button
+          type="button"
+          data-add-page
+          title="新しいページを追加"
+          aria-label="新しいページを追加"
+          class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-80"
+          style="color: var(--cn-accent);"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </button>
+      </div>
+
+      <span
+        data-save-label
+        class="hidden md:inline-block shrink-0 text-xs tabular-nums pl-1"
+        style="color: var(--cn-text-muted);"
+      ></span>
+    `;
+
+    this.saveLabelEl = this.navPillEl.querySelector<HTMLElement>('[data-save-label]');
+    this.updateSaveLabel();
+
+    this.navPillEl.querySelector('[data-back-home]')?.addEventListener('click', () =>
+      this.callbacks.onBackHome(),
+    );
+
+    const titleInput = this.navPillEl.querySelector<HTMLInputElement>('[data-title-input]');
+    titleInput?.addEventListener('input', () => {
+      this.notebook = {
+        ...this.notebook,
+        title: titleInput.value,
+        updatedAt: Date.now(),
+      };
+      this.callbacks.onNotebookChange(this.notebook);
+    });
+
+    this.navPillEl.querySelector('[data-prev-page]')?.addEventListener('click', () => {
+      const idx = this.getActivePageIndex();
+      if (idx > 0) this.switchToPage(this.notebook.pages[idx - 1].id);
+    });
+
+    this.navPillEl.querySelector('[data-next-page]')?.addEventListener('click', () => {
+      const idx = this.getActivePageIndex();
+      if (idx < this.notebook.pages.length - 1) {
+        this.switchToPage(this.notebook.pages[idx + 1].id);
+      }
+    });
+
+    this.navPillEl.querySelector('[data-open-pages]')?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderPopover();
+      this.pagesModalOpen = true;
+      this.renderPagesModal();
+    });
+
+    this.navPillEl.querySelector('[data-add-page]')?.addEventListener('click', () =>
+      this.addPageAfterCurrent(),
+    );
+  }
+
+  // ---- 4辺可動描画ツールバー ----
 
   private applyToolbarPosition(): void {
     const el = this.toolbarEl;
@@ -835,19 +1211,23 @@ export class CanvasView {
     el.style.left = '';
     el.style.right = '';
     el.style.transform = '';
+    el.style.maxWidth = '';
 
     const pad = '12px';
     if (this.dockEdge === 'top') {
-      el.style.top = `calc(${pad} + env(safe-area-inset-top, 0px))`;
-      el.style.left = pad;
-      el.style.right = pad;
+      // 左上固定ナビピルと絶対に重ならないよう、その直下の中央にドック
+      el.style.top = `calc(64px + env(safe-area-inset-top, 0px))`;
+      el.style.left = '50%';
+      el.style.transform = 'translateX(-50%)';
+      el.style.maxWidth = 'calc(100vw - 24px)';
     } else if (this.dockEdge === 'bottom') {
       el.style.bottom = `calc(${pad} + env(safe-area-inset-bottom, 0px))`;
-      el.style.left = pad;
-      el.style.right = pad;
+      el.style.left = '50%';
+      el.style.transform = 'translateX(-50%)';
+      el.style.maxWidth = 'calc(100vw - 24px)';
     } else if (this.dockEdge === 'left') {
       el.style.left = `calc(${pad} + env(safe-area-inset-left, 0px))`;
-      el.style.top = '50%';
+      el.style.top = '54%';
       el.style.transform = 'translateY(-50%)';
     } else {
       el.style.right = `calc(${pad} + env(safe-area-inset-right, 0px))`;
@@ -865,20 +1245,277 @@ export class CanvasView {
     el.style.transform = '';
 
     if (this.dockEdge === 'top') {
-      el.style.top = 'calc(72px + env(safe-area-inset-top, 0px))';
-      el.style.right = '12px';
+      el.style.top = 'calc(124px + env(safe-area-inset-top, 0px))';
+      el.style.left = '50%';
+      el.style.transform = 'translateX(-50%)';
     } else if (this.dockEdge === 'bottom') {
       el.style.bottom = 'calc(72px + env(safe-area-inset-bottom, 0px))';
-      el.style.right = '12px';
+      el.style.left = '50%';
+      el.style.transform = 'translateX(-50%)';
     } else if (this.dockEdge === 'left') {
-      el.style.left = 'calc(76px + env(safe-area-inset-left, 0px))';
-      el.style.top = '50%';
+      el.style.left = 'calc(78px + env(safe-area-inset-left, 0px))';
+      el.style.top = '54%';
       el.style.transform = 'translateY(-50%)';
     } else {
-      el.style.right = 'calc(76px + env(safe-area-inset-right, 0px))';
+      el.style.right = 'calc(78px + env(safe-area-inset-right, 0px))';
       el.style.top = '50%';
       el.style.transform = 'translateY(-50%)';
     }
+  }
+
+  private renderToolbar(): void {
+    this.applyToolbarPosition();
+    const vertical = this.isVerticalDock();
+    const theme = this.notebook.background.theme;
+    const activePen = getPenDefinition(this.penId);
+    const stabVal = this.stabilizer.getStrength();
+    const stabLabel = getStabilizerPresetLabel(stabVal);
+    const canUndo = this.history.canUndo();
+    const canRedo = this.history.canRedo();
+
+    const divider = vertical
+      ? '<div class="w-6 h-px shrink-0" style="background-color: var(--cn-border);"></div>'
+      : '<div class="w-px h-5 shrink-0" style="background-color: var(--cn-border);"></div>';
+
+    const toolBtnStyle = (active: boolean) =>
+      active
+        ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
+        : 'color: var(--cn-text-muted);';
+
+    const swatches = PEN_COLORS.map((c) => {
+      const selected = this.toolMode === 'pen' && this.penColor === c.value;
+      const displayColor = resolveInkColor(c.value, theme);
+      return `
+        <button
+          type="button"
+          data-pen-color="${c.value}"
+          title="${c.label}"
+          aria-label="インク色: ${c.label}"
+          class="cn-btn w-6 h-6 rounded-full shrink-0 ${
+            selected ? 'ring-2 ring-offset-1 ring-blue-500 scale-105' : 'hover:scale-105'
+          }"
+          style="background-color: ${displayColor}; border: 1.5px solid var(--cn-border);"
+        ></button>
+      `;
+    }).join('');
+
+    this.toolbarEl.innerHTML = `
+      <div class="flex ${
+        vertical
+          ? 'flex-col items-center py-2.5 px-1.5 gap-2 max-h-[82dvh] overflow-y-auto'
+          : 'flex-row items-center gap-1.5 sm:gap-2 px-2.5 min-h-[50px] overflow-x-auto'
+      }">
+        <!-- 4辺移動ドラッグハンドル -->
+        <button
+          type="button"
+          data-toolbar-drag
+          title="ドラッグして上・下・左・右へ移動"
+          aria-label="ツールバーをドラッグして移動"
+          class="cn-btn shrink-0 w-7 h-7 rounded-lg flex items-center justify-center cursor-grab active:cursor-grabbing"
+          style="color: var(--cn-text-muted);"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="9" cy="6" r="1.7"></circle>
+            <circle cx="15" cy="6" r="1.7"></circle>
+            <circle cx="9" cy="12" r="1.7"></circle>
+            <circle cx="15" cy="12" r="1.7"></circle>
+            <circle cx="9" cy="18" r="1.7"></circle>
+            <circle cx="15" cy="18" r="1.7"></circle>
+          </svg>
+        </button>
+
+        ${divider}
+
+        <!-- 4ツール（ペン再タップでペン種変更 / ピクセル消しゴム / 投げ縄 / 手のひら） -->
+        <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-tool-mode="pen"
+            title="ペン（再タップでペン種・太さを変更 / P）"
+            aria-label="ペン（${activePen.label}）"
+            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2 gap-1'} rounded-xl flex items-center text-xs font-medium"
+            style="${toolBtnStyle(this.toolMode === 'pen')}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              ${activePen.iconSvg}
+            </svg>
+            ${vertical ? '' : `<span class="hidden sm:inline">${activePen.label}</span>`}
+          </button>
+
+          <button
+            type="button"
+            data-tool-mode="eraser"
+            title="ピクセル消しゴム（再タップでサイズ変更 / E）"
+            aria-label="ピクセル消しゴム"
+            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+            style="${toolBtnStyle(this.toolMode === 'eraser')}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 20H7L3 16c-.6-.6-.6-1.5 0-2.1l10-10c.6-.6 1.5-.6 2.1 0l6 6c.6.6.6 1.5 0 2.1L13 20"></path>
+              <path d="M6 11l7 7"></path>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            data-tool-mode="lasso"
+            title="投げ縄選択（囲んで移動・拡縮・複製・色変更・削除 / L）"
+            aria-label="投げ縄選択"
+            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+            style="${toolBtnStyle(this.toolMode === 'lasso')}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.5" aria-hidden="true">
+              <ellipse cx="12" cy="11" rx="8" ry="6"></ellipse>
+              <path d="M9 17c-1 2.5 1 4 3 4" stroke-dasharray="none"></path>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            data-tool-mode="hand"
+            title="手のひら移動 (H / Space)"
+            aria-label="手のひら移動"
+            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+            style="${toolBtnStyle(this.toolMode === 'hand')}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"></path>
+              <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"></path>
+              <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"></path>
+              <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
+            </svg>
+          </button>
+        </div>
+
+        <!-- 手ブレ補正（5段階プリセット専用ボタン） -->
+        <button
+          type="button"
+          data-toggle-popover="stabilizer"
+          title="手ブレ補正（5段階から選択）"
+          aria-label="手ブレ補正: ${stabLabel}"
+          class="cn-btn ${
+            vertical ? 'w-11 py-1 flex-col gap-0.5' : 'h-9 px-2.5 flex-row gap-1.5'
+          } rounded-xl border flex items-center justify-center text-xs font-medium shrink-0"
+          style="${
+            this.activePopover === 'stabilizer'
+              ? 'border-color: var(--cn-accent); background-color: var(--cn-hover); color: var(--cn-text);'
+              : 'border-color: var(--cn-border); color: var(--cn-text);'
+          }"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 17c3.5-6 6.5-6 9 0s5.5 6 9-10"></path>
+          </svg>
+          <span>${vertical ? stabLabel : `補正:${stabLabel}`}</span>
+        </button>
+
+        ${divider}
+
+        <!-- インク色 -->
+        <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1.5 shrink-0">${swatches}</div>
+
+        ${divider}
+
+        <!-- Undo / Redo（戻るボタンと完全に分離） -->
+        <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            data-undo
+            ${canUndo ? '' : 'disabled'}
+            title="元に戻す (Ctrl+Z)"
+            aria-label="元に戻す"
+            class="cn-btn ${vertical ? 'w-9 h-8' : 'h-8 px-2 gap-1'} rounded-lg flex items-center justify-center text-xs font-medium ${canUndo ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+            style="color: var(--cn-text);"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7v6h6"></path>
+              <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+            </svg>
+            ${vertical ? '' : '<span class="hidden lg:inline">戻す</span>'}
+          </button>
+          <button
+            type="button"
+            data-redo
+            ${canRedo ? '' : 'disabled'}
+            title="やり直す (Ctrl+Shift+Z)"
+            aria-label="やり直す"
+            class="cn-btn ${vertical ? 'w-9 h-8' : 'h-8 px-2 gap-1'} rounded-lg flex items-center justify-center text-xs font-medium ${canRedo ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+            style="color: var(--cn-text);"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 7v6h-6"></path>
+              <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"></path>
+            </svg>
+            ${vertical ? '' : '<span class="hidden lg:inline">進む</span>'}
+          </button>
+        </div>
+
+        ${divider}
+
+        <!-- 用紙・表紙設定 + スタイラス専用 + 回転/ズーム -->
+        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1 shrink-0'}">
+          <button
+            type="button"
+            data-toggle-popover="bg"
+            title="用紙・表紙・ジェスチャー設定"
+            aria-label="用紙・表紙・設定"
+            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+            style="${
+              this.activePopover === 'bg'
+                ? 'background-color: var(--cn-hover); color: var(--cn-text);'
+                : 'color: var(--cn-text);'
+            }"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <line x1="3" y1="9" x2="21" y2="9"></line>
+              <line x1="3" y1="15" x2="21" y2="15"></line>
+              <line x1="9" y1="3" x2="9" y2="21"></line>
+              <line x1="15" y1="3" x2="15" y2="21"></line>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            data-toggle-stylus
+            aria-pressed="${this.stylusOnly}"
+            title="スタイラス専用モード切替（ON: 指はパン＆ピンチ、Apple Pencilで描画）"
+            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2 gap-1'} rounded-xl flex items-center text-xs font-medium border"
+            style="${
+              this.stylusOnly
+                ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+                : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+            }"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
+            </svg>
+            ${vertical ? '' : `<span class="hidden xl:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
+          </button>
+
+          <button
+            type="button"
+            data-reset-rotation
+            title="クリックで回転を0°へリセット (R)"
+            class="hidden cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-8 px-2 text-xs'} rounded-lg font-medium tabular-nums border flex items-center justify-center"
+            style="color: var(--cn-accent); border-color: var(--cn-border);"
+          >0°</button>
+
+          <button
+            type="button"
+            data-reset-zoom
+            title="クリックで100%・0°へリセット (0)"
+            class="cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-8 px-1.5 text-xs'} rounded-lg font-medium tabular-nums flex items-center justify-center"
+            style="color: var(--cn-text-muted);"
+            data-zoom-label
+          >100%</button>
+        </div>
+      </div>
+    `;
+
+    this.zoomLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-zoom-label]');
+    this.rotationBtnEl = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
+    this.updateZoomLabel();
+    this.bindToolbarEvents();
   }
 
   private renderSelectionBar(): void {
@@ -897,7 +1534,7 @@ export class CanvasView {
     const topCenter = worldToScreen(this.camera, (bounds.minX + bounds.maxX) * 0.5, bounds.minY);
     const rect = this.stageEl.getBoundingClientRect();
     const clampedX = Math.min(Math.max(150, topCenter.x), Math.max(150, rect.width - 150));
-    const clampedY = Math.min(Math.max(76, topCenter.y - 52), Math.max(76, rect.height - 72));
+    const clampedY = Math.min(Math.max(120, topCenter.y - 52), Math.max(120, rect.height - 72));
 
     el.style.left = `${clampedX}px`;
     el.style.top = `${clampedY}px`;
@@ -950,293 +1587,6 @@ export class CanvasView {
     });
   }
 
-  private renderToolbar(): void {
-    this.applyToolbarPosition();
-    const vertical = this.isVerticalDock();
-    const theme = this.notebook.background.theme;
-    const activePen = getPenDefinition(this.penId);
-    const stabVal = this.stabilizer.getStrength();
-    const canUndo = this.history.canUndo();
-    const canRedo = this.history.canRedo();
-
-    const divider = vertical
-      ? '<div class="w-6 h-px shrink-0" style="background-color: var(--cn-border);"></div>'
-      : '<div class="w-px h-5 shrink-0" style="background-color: var(--cn-border);"></div>';
-
-    const toolBtnStyle = (active: boolean) =>
-      active
-        ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
-        : 'color: var(--cn-text-muted);';
-
-    const swatches = PEN_COLORS.map((c) => {
-      const selected = this.toolMode === 'pen' && this.penColor === c.value;
-      const displayColor = resolveInkColor(c.value, theme);
-      return `
-        <button
-          type="button"
-          data-pen-color="${c.value}"
-          title="${c.label}"
-          aria-label="インク色: ${c.label}"
-          class="cn-btn w-6 h-6 rounded-full shrink-0 ${
-            selected ? 'ring-2 ring-offset-1 ring-blue-500 scale-105' : 'hover:scale-105'
-          }"
-          style="background-color: ${displayColor}; border: 1.5px solid var(--cn-border);"
-        ></button>
-      `;
-    }).join('');
-
-    this.toolbarEl.innerHTML = `
-      <div class="flex ${
-        vertical
-          ? 'flex-col items-center py-2.5 px-1.5 gap-2 max-h-[88dvh] overflow-y-auto'
-          : 'flex-row items-center justify-between gap-2 px-2.5 sm:px-3.5 min-h-[52px] overflow-x-auto'
-      }">
-        <!-- ドラッグ移動ハンドル + ホームへ戻る + タイトル -->
-        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1.5 min-w-0'}">
-          <button
-            type="button"
-            data-toolbar-drag
-            title="ドラッグして上・下・左・右へ移動"
-            aria-label="ツールバーをドラッグして移動"
-            class="cn-btn shrink-0 w-8 h-8 rounded-lg flex items-center justify-center cursor-grab active:cursor-grabbing"
-            style="color: var(--cn-text-muted);"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <circle cx="9" cy="6" r="1.7"></circle>
-              <circle cx="15" cy="6" r="1.7"></circle>
-              <circle cx="9" cy="12" r="1.7"></circle>
-              <circle cx="15" cy="12" r="1.7"></circle>
-              <circle cx="9" cy="18" r="1.7"></circle>
-              <circle cx="15" cy="18" r="1.7"></circle>
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            data-back-home
-            title="ノート一覧へ戻る"
-            aria-label="ノート一覧へ戻る"
-            class="cn-btn shrink-0 w-9 h-9 rounded-xl flex items-center justify-center hover:opacity-80"
-            style="color: var(--cn-text);"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="19" y1="12" x2="5" y2="12"></line>
-              <polyline points="12 19 5 12 12 5"></polyline>
-            </svg>
-          </button>
-
-          ${
-            vertical
-              ? ''
-              : `
-                <input
-                  type="text"
-                  data-title-input
-                  value="${escapeHtml(this.notebook.title)}"
-                  aria-label="ノートタイトル"
-                  class="min-w-0 w-24 sm:w-36 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
-                  style="color: var(--cn-text);"
-                />
-                <span
-                  data-save-label
-                  class="hidden xl:inline-block shrink-0 text-xs tabular-nums"
-                  style="color: var(--cn-text-muted);"
-                ></span>
-              `
-          }
-        </div>
-
-        ${divider}
-
-        <!-- 4ツール（ペン / ピクセル消しゴム / 投げ縄 / 手のひら）+ 補正 + 色 + Undo/Redo -->
-        <div class="flex ${vertical ? 'flex-col items-center gap-2' : 'items-center gap-1.5 sm:gap-2 shrink-0'}">
-          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1">
-            <button
-              type="button"
-              data-tool-mode="pen"
-              title="ペンで描く (P)"
-              aria-label="ペン"
-              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${toolBtnStyle(this.toolMode === 'pen')}"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                ${activePen.iconSvg}
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              data-tool-mode="eraser"
-              title="ピクセル消しゴム（再タップでサイズ調整 / E）"
-              aria-label="ピクセル消しゴム"
-              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${toolBtnStyle(this.toolMode === 'eraser')}"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20 20H7L3 16c-.6-.6-.6-1.5 0-2.1l10-10c.6-.6 1.5-.6 2.1 0l6 6c.6.6.6 1.5 0 2.1L13 20"></path>
-                <path d="M6 11l7 7"></path>
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              data-tool-mode="lasso"
-              title="投げ縄選択（囲んで移動・拡縮・複製・色変更・削除 / L）"
-              aria-label="投げ縄選択"
-              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${toolBtnStyle(this.toolMode === 'lasso')}"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.5" aria-hidden="true">
-                <ellipse cx="12" cy="11" rx="8" ry="6"></ellipse>
-                <path d="M9 17c-1 2.5 1 4 3 4" stroke-dasharray="none"></path>
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              data-tool-mode="hand"
-              title="手のひら（キャンバスを自由に移動 / H / Space）"
-              aria-label="手のひら移動"
-              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${toolBtnStyle(this.toolMode === 'hand')}"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"></path>
-                <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"></path>
-                <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"></path>
-                <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
-              </svg>
-            </button>
-          </div>
-
-          <!-- ペン種・太さ・手ブレ補正ボタン -->
-          <button
-            type="button"
-            data-toggle-popover="pen"
-            title="ペン種・太さ・手ブレ補正を設定"
-            aria-label="ペン設定と手ブレ補正"
-            class="cn-btn ${
-              vertical ? 'w-11 py-1.5 flex-col gap-0.5' : 'h-9 px-2.5 flex-row gap-1.5'
-            } rounded-xl border flex items-center justify-center text-xs sm:text-sm font-medium tabular-nums"
-            style="${
-              this.activePopover === 'pen'
-                ? 'border-color: var(--cn-accent); background-color: var(--cn-hover); color: var(--cn-text);'
-                : 'border-color: var(--cn-border); color: var(--cn-text);'
-            }"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 17c3.5-6 6.5-6 9 0s5.5 6 9-10"></path>
-            </svg>
-            <span>${vertical ? `${stabVal}%` : `補正 ${stabVal}%`}</span>
-          </button>
-
-          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1.5">${swatches}</div>
-
-          <!-- Undo / Redo -->
-          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-0.5">
-            <button
-              type="button"
-              data-undo
-              ${canUndo ? '' : 'disabled'}
-              title="元に戻す (Ctrl+Z)"
-              aria-label="元に戻す"
-              class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center ${canUndo ? 'hover:opacity-80' : 'opacity-35 cursor-not-allowed'}"
-              style="color: var(--cn-text);"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="9 14 4 9 9 4"></polyline>
-                <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
-              </svg>
-            </button>
-            <button
-              type="button"
-              data-redo
-              ${canRedo ? '' : 'disabled'}
-              title="やり直す (Ctrl+Shift+Z)"
-              aria-label="やり直す"
-              class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center ${canRedo ? 'hover:opacity-80' : 'opacity-35 cursor-not-allowed'}"
-              style="color: var(--cn-text);"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="15 14 20 9 15 4"></polyline>
-                <path d="M4 20v-7a4 4 0 0 1 4-4h12"></path>
-              </svg>
-            </button>
-          </div>
-        </div>
-
-        ${divider}
-
-        <!-- 用紙・設定 + スタイラス専用 + 回転/ズーム -->
-        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1 sm:gap-1.5 shrink-0'}">
-          <button
-            type="button"
-            data-toggle-popover="bg"
-            title="用紙テーマ・罫線・ジェスチャー設定"
-            aria-label="用紙テーマ・罫線・設定"
-            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2.5 gap-1.5'} rounded-xl flex items-center text-sm font-medium"
-            style="${
-              this.activePopover === 'bg'
-                ? 'background-color: var(--cn-hover); color: var(--cn-text);'
-                : 'color: var(--cn-text);'
-            }"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-              <line x1="3" y1="9" x2="21" y2="9"></line>
-              <line x1="3" y1="15" x2="21" y2="15"></line>
-              <line x1="9" y1="3" x2="9" y2="21"></line>
-              <line x1="15" y1="3" x2="15" y2="21"></line>
-            </svg>
-            ${vertical ? '' : '<span class="hidden xl:inline">用紙</span>'}
-          </button>
-
-          <button
-            type="button"
-            data-toggle-stylus
-            aria-pressed="${this.stylusOnly}"
-            title="スタイラス専用モード切替（ON: 指はパン＆ピンチ、Apple Pencilで描画）"
-            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2.5 gap-1.5'} rounded-xl flex items-center text-sm font-medium border"
-            style="${
-              this.stylusOnly
-                ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
-                : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
-            }"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
-            </svg>
-            ${vertical ? '' : `<span class="hidden lg:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
-          </button>
-
-          <button
-            type="button"
-            data-reset-rotation
-            title="クリックで回転を0°へリセット (R)"
-            class="hidden cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-9 px-2 text-sm'} rounded-xl font-medium tabular-nums border flex items-center justify-center"
-            style="color: var(--cn-accent); border-color: var(--cn-border);"
-          >0°</button>
-
-          <button
-            type="button"
-            data-reset-zoom
-            title="クリックで100%・0°へリセット (0)"
-            class="cn-btn ${vertical ? 'w-11 h-8 text-xs' : 'h-9 px-2 text-sm'} rounded-xl font-medium tabular-nums flex items-center justify-center"
-            style="color: var(--cn-text-muted);"
-            data-zoom-label
-          >100%</button>
-        </div>
-      </div>
-    `;
-
-    this.zoomLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-zoom-label]');
-    this.rotationBtnEl = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
-    this.saveLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-save-label]');
-    this.updateZoomLabel();
-    this.updateSaveLabel();
-    this.bindToolbarEvents();
-  }
-
   private renderPopover(): void {
     const el = this.popoverEl;
     if (this.activePopover === 'none') {
@@ -1247,59 +1597,33 @@ export class CanvasView {
     this.applyPopoverPosition();
     el.classList.remove('hidden');
 
+    // 1. ペン設定ポップオーバー（ペンボタン再タップで開く：3種＋太さ＋自由カラー）
     if (this.activePopover === 'pen') {
-      const stabVal = this.stabilizer.getStrength();
       el.innerHTML = `
         <div class="flex items-center justify-between">
-          <span class="text-sm font-semibold">ペン・手ブレ補正</span>
+          <span class="text-sm font-semibold">ペンの種類・太さ</span>
           <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
         </div>
 
-        <div class="space-y-1.5">
-          <div class="text-xs font-medium" style="color: var(--cn-text-muted);">ペン種</div>
-          <div class="grid grid-cols-2 gap-1.5">
-            ${PEN_LIST.map((p) => {
-              const active = this.penId === p.id;
-              return `
-                <button
-                  type="button"
-                  data-select-pen="${p.id}"
-                  class="cn-btn flex items-center gap-2 py-2 px-2.5 rounded-xl border text-sm font-medium"
-                  style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
-                    active ? 'var(--cn-active-bg)' : 'transparent'
-                  }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    ${p.iconSvg}
-                  </svg>
-                  <span>${p.label}</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-        </div>
-
-        <div class="space-y-2">
-          <div class="flex items-center justify-between text-sm">
-            <label for="stabilizer-slider" class="font-medium">手ブレ補正</label>
-            <span data-stabilizer-value class="font-semibold tabular-nums" style="color: var(--cn-accent);">${stabVal}%</span>
-          </div>
-          <input
-            id="stabilizer-slider"
-            type="range"
-            min="0"
-            max="90"
-            step="5"
-            value="${stabVal}"
-            data-stabilizer-slider
-            style="touch-action: pan-x; accent-color: var(--cn-accent);"
-            class="w-full h-2 rounded-lg cursor-pointer"
-          />
-          <div class="flex justify-between text-xs tabular-nums" style="color: var(--cn-text-muted);">
-            <span>0% (オフ)</span>
-            <span>50% (標準)</span>
-            <span>90% (強)</span>
-          </div>
+        <div class="grid grid-cols-3 gap-1.5">
+          ${PEN_LIST.map((p) => {
+            const active = this.penId === p.id;
+            return `
+              <button
+                type="button"
+                data-select-pen="${p.id}"
+                class="cn-btn flex flex-col items-center gap-1.5 py-2.5 px-2 rounded-xl border text-xs font-medium"
+                style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                  active ? 'var(--cn-active-bg)' : 'transparent'
+                }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  ${p.iconSvg}
+                </svg>
+                <span>${p.label}</span>
+              </button>
+            `;
+          }).join('')}
         </div>
 
         <div class="space-y-2">
@@ -1335,6 +1659,42 @@ export class CanvasView {
       return;
     }
 
+    // 2. 手ブレ補正専用ポップオーバー（5段階プリセット選択）
+    if (this.activePopover === 'stabilizer') {
+      const currentVal = this.stabilizer.getStrength();
+      el.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-semibold">手ブレ補正</span>
+          <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
+        </div>
+
+        <div class="space-y-1.5">
+          ${STABILIZER_PRESETS.map((preset) => {
+            const active = Math.abs(currentVal - preset.value) <= 6;
+            return `
+              <button
+                type="button"
+                data-select-stabilizer="${preset.value}"
+                class="cn-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl border text-left"
+                style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                  active ? 'var(--cn-active-bg)' : 'transparent'
+                }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+              >
+                <div>
+                  <div class="text-sm font-semibold">${preset.label}</div>
+                  <div class="text-xs opacity-75">${preset.desc}</div>
+                </div>
+                <span class="text-xs font-semibold tabular-nums">${preset.value}%</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      `;
+      this.bindStabilizerPopoverEvents();
+      return;
+    }
+
+    // 3. ピクセル消しゴムサイズポップオーバー
     if (this.activePopover === 'eraser') {
       el.innerHTML = `
         <div class="flex items-center justify-between">
@@ -1371,12 +1731,14 @@ export class CanvasView {
       return;
     }
 
-    // 背景・ジェスチャー設定ポップオーバー
+    // 4. 用紙・表紙・設定ポップオーバー
     const currentTheme = this.notebook.background.theme;
     const currentPattern = this.notebook.background.pattern;
+    const cover = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
+
     el.innerHTML = `
       <div class="flex items-center justify-between">
-        <span class="text-sm font-semibold">用紙・設定</span>
+        <span class="text-sm font-semibold">用紙・表紙・設定</span>
         <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
       </div>
 
@@ -1390,12 +1752,12 @@ export class CanvasView {
               <button
                 type="button"
                 data-set-theme="${t.id}"
-                class="cn-btn flex flex-col items-center gap-1.5 py-2.5 px-2 rounded-xl border text-sm font-medium"
+                class="cn-btn flex flex-col items-center gap-1 py-2 px-2 rounded-xl border text-xs font-medium"
                 style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
                   active ? 'var(--cn-hover)' : 'transparent'
                 }; color: var(--cn-text);"
               >
-                <span class="w-6 h-6 rounded-full border" style="background-color: ${tokens.canvasBg}; border-color: var(--cn-border);"></span>
+                <span class="w-5 h-5 rounded-full border" style="background-color: ${tokens.canvasBg}; border-color: var(--cn-border);"></span>
                 <span>${t.label}</span>
               </button>
             `;
@@ -1405,14 +1767,14 @@ export class CanvasView {
 
       <div class="space-y-2">
         <div class="text-xs font-medium" style="color: var(--cn-text-muted);">罫線パターン</div>
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-4 gap-1.5">
           ${PATTERN_OPTIONS.map((p) => {
             const active = currentPattern === p.id;
             return `
               <button
                 type="button"
                 data-set-pattern="${p.id}"
-                class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                class="cn-btn py-1.5 px-2 rounded-xl border text-xs font-medium"
                 style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
                   active ? 'var(--cn-active-bg)' : 'transparent'
                 }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
@@ -1422,6 +1784,61 @@ export class CanvasView {
             `;
           }).join('')}
         </div>
+      </div>
+
+      <!-- 表紙デザイン（ホーム画面表示用） -->
+      <div class="pt-2 border-t space-y-2.5" style="border-color: var(--cn-border);">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-medium" style="color: var(--cn-text-muted);">ホームの表紙デザイン</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked="${cover.enabled}"
+            data-toggle-cover
+            class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border"
+            style="${
+              cover.enabled
+                ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+                : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+            }"
+          >${cover.enabled ? '表紙あり' : '表紙なし'}</button>
+        </div>
+
+        ${
+          cover.enabled
+            ? `
+              <div class="flex items-center justify-between gap-1.5">
+                ${COVER_COLORS.map((c) => {
+                  const active = cover.color === c.value;
+                  return `
+                    <button
+                      type="button"
+                      data-cover-color="${c.value}"
+                      title="${c.label}"
+                      class="cn-btn w-7 h-7 rounded-full ${active ? 'ring-2 ring-offset-1 ring-blue-500 scale-105' : ''}"
+                      style="background-color: ${c.value}; border: 1.5px solid var(--cn-border);"
+                    ></button>
+                  `;
+                }).join('')}
+              </div>
+              <div class="grid grid-cols-4 gap-1.5">
+                ${COVER_PATTERNS.map((pt) => {
+                  const active = cover.pattern === pt.id;
+                  return `
+                    <button
+                      type="button"
+                      data-cover-pattern="${pt.id}"
+                      class="cn-btn py-1 rounded-lg border text-xs font-medium"
+                      style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                        active ? 'var(--cn-hover)' : 'transparent'
+                      }; color: var(--cn-text);"
+                    >${pt.label}</button>
+                  `;
+                }).join('')}
+              </div>
+            `
+            : ''
+        }
       </div>
 
       <div class="pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--cn-border);">
@@ -1447,27 +1864,176 @@ export class CanvasView {
     this.bindBgPopoverEvents();
   }
 
+  // ---- 複数ページサムネイル一覧モーダル ----
+
+  private renderPagesModal(): void {
+    const el = this.pagesModalEl;
+    if (!this.pagesModalOpen) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+
+    el.classList.remove('hidden');
+    const tokens = getThemeTokens(this.notebook.background.theme);
+    const activeId = this.notebook.activePageId;
+    const total = this.notebook.pages.length;
+
+    el.innerHTML = `
+      <div class="w-full h-full bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4" data-pages-backdrop>
+        <div
+          class="cn-popover w-full max-w-3xl max-h-[84dvh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
+          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
+          role="dialog"
+          aria-modal="true"
+          aria-label="ページ一覧"
+        >
+          <div class="px-5 py-3.5 border-b flex items-center justify-between" style="border-color: var(--cn-border);">
+            <div>
+              <h2 class="text-base font-semibold">${escapeHtml(this.notebook.title)} — ページ一覧</h2>
+              <p class="text-xs mt-0.5 tabular-nums" style="color: var(--cn-text-muted);">全 ${total} ページ</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                data-modal-add-page
+                class="cn-btn h-8 px-3 rounded-lg text-xs font-medium"
+                style="background-color: var(--cn-active-bg); color: var(--cn-active-text);"
+              >+ ページ追加</button>
+              <button
+                type="button"
+                data-close-pages
+                aria-label="閉じる"
+                class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center"
+                style="color: var(--cn-text-muted);"
+              >✕</button>
+            </div>
+          </div>
+
+          <div class="p-5 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+            ${this.notebook.pages
+              .map((page, idx) => {
+                const isCurrent = page.id === activeId;
+                const miniSvg = buildPageMiniSvg(page, this.notebook.background.theme);
+                return `
+                  <div
+                    class="rounded-xl border overflow-hidden flex flex-col"
+                    style="border-color: ${isCurrent ? 'var(--cn-accent)' : 'var(--cn-border)'}; box-shadow: ${
+                      isCurrent ? '0 0 0 2px rgba(37,99,235,0.22)' : 'none'
+                    };"
+                  >
+                    <button
+                      type="button"
+                      data-jump-page="${page.id}"
+                      class="relative aspect-[3/4] w-full overflow-hidden border-b"
+                      style="background-color: ${tokens.canvasBg}; border-color: var(--cn-border);"
+                    >
+                      ${
+                        miniSvg
+                          ? `<div class="absolute inset-2">${miniSvg}</div>`
+                          : `<div class="absolute inset-0 flex items-center justify-center text-xs" style="color: var(--cn-text-muted);">白紙</div>`
+                      }
+                      <span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums" style="background-color: var(--cn-surface); color: var(--cn-text);">${idx + 1}</span>
+                    </button>
+
+                    <div class="p-1.5 flex items-center justify-between gap-1 text-xs">
+                      <div class="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          data-move-page-left="${page.id}"
+                          ${idx === 0 ? 'disabled' : ''}
+                          title="左へ移動"
+                          class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === 0 ? 'opacity-25' : ''}"
+                        >←</button>
+                        <button
+                          type="button"
+                          data-move-page-right="${page.id}"
+                          ${idx === total - 1 ? 'disabled' : ''}
+                          title="右へ移動"
+                          class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === total - 1 ? 'opacity-25' : ''}"
+                        >→</button>
+                      </div>
+                      <div class="flex items-center gap-1">
+                        <button type="button" data-dup-page="${page.id}" title="複製" class="cn-btn px-1.5 py-0.5 rounded hover:opacity-75">複製</button>
+                        ${
+                          total > 1
+                            ? `<button type="button" data-del-page="${page.id}" title="削除" class="cn-btn px-1.5 py-0.5 rounded text-red-500 hover:bg-red-500/10">削除</button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    el.querySelector('[data-pages-backdrop]')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.pagesModalOpen = false;
+        this.renderPagesModal();
+      }
+    });
+    el.querySelector('[data-close-pages]')?.addEventListener('click', () => {
+      this.pagesModalOpen = false;
+      this.renderPagesModal();
+    });
+    el.querySelector('[data-modal-add-page]')?.addEventListener('click', () =>
+      this.addPageAfterCurrent(),
+    );
+    el.querySelectorAll<HTMLButtonElement>('[data-jump-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.jumpPage;
+        this.pagesModalOpen = false;
+        this.renderPagesModal();
+        if (id) this.switchToPage(id);
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-move-page-left]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.movePageLeft;
+        if (id) this.movePageOrder(id, -1);
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-move-page-right]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.movePageRight;
+        if (id) this.movePageOrder(id, 1);
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-dup-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.dupPage;
+        if (id) this.duplicatePageById(id);
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-del-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.delPage;
+        if (id) this.deletePageById(id);
+      });
+    });
+  }
+
+  // ---- イベントバインド ----
+
   private bindToolbarEvents(): void {
     const dragHandle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-toolbar-drag]');
     dragHandle?.addEventListener('pointerdown', this.handleToolbarDragStart);
 
-    const backBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-back-home]');
-    backBtn?.addEventListener('click', () => this.callbacks.onBackHome());
-
-    const titleInput = this.toolbarEl.querySelector<HTMLInputElement>('[data-title-input]');
-    titleInput?.addEventListener('input', () => {
-      this.notebook = {
-        ...this.notebook,
-        title: titleInput.value,
-        updatedAt: Date.now(),
-      };
-      this.callbacks.onNotebookChange(this.notebook);
-    });
-
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-tool-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.dataset.toolMode as ToolMode;
-        // 消しゴムが既に選択中なら再タップでサイズポップオーバーを開閉
+        // ペン再タップでペン種・太さポップオーバー、消しゴム再タップでサイズポップオーバー
+        if (nextMode === 'pen' && this.toolMode === 'pen') {
+          this.activePopover = this.activePopover === 'pen' ? 'none' : 'pen';
+          this.renderToolbar();
+          this.renderPopover();
+          return;
+        }
         if (nextMode === 'eraser' && this.toolMode === 'eraser') {
           this.activePopover = this.activePopover === 'eraser' ? 'none' : 'eraser';
           this.renderToolbar();
@@ -1536,20 +2102,6 @@ export class CanvasView {
       });
     });
 
-    const stabSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-stabilizer-slider]');
-    const stabLabel = this.popoverEl.querySelector<HTMLElement>('[data-stabilizer-value]');
-    stabSlider?.addEventListener('input', () => {
-      const val = clampStrength(Number(stabSlider.value));
-      this.stabilizer.setStrength(val);
-      if (stabLabel) stabLabel.textContent = `${val}%`;
-      try {
-        localStorage.setItem(STORAGE_STABILIZER_KEY, String(val));
-      } catch {
-        // ignore
-      }
-      this.renderToolbar();
-    });
-
     const widthSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-width-slider]');
     const widthLabel = this.popoverEl.querySelector<HTMLElement>('[data-width-value]');
     widthSlider?.addEventListener('input', () => {
@@ -1561,6 +2113,29 @@ export class CanvasView {
     colorInput?.addEventListener('input', () => {
       this.penColor = colorInput.value;
       this.setToolMode('pen');
+    });
+  }
+
+  private bindStabilizerPopoverEvents(): void {
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderToolbar();
+      this.renderPopover();
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-select-stabilizer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = clampStrength(Number(btn.dataset.selectStabilizer));
+        this.stabilizer.setStrength(val);
+        try {
+          localStorage.setItem(STORAGE_STABILIZER_KEY, String(val));
+        } catch {
+          // ignore
+        }
+        this.activePopover = 'none';
+        this.renderToolbar();
+        this.renderPopover();
+      });
     });
   }
 
@@ -1606,6 +2181,7 @@ export class CanvasView {
           updatedAt: Date.now(),
         };
         applyThemeVars(this.rootEl, nextTheme);
+        this.renderNavPill();
         this.renderToolbar();
         this.renderPopover();
         this.renderSelectionBar();
@@ -1632,6 +2208,47 @@ export class CanvasView {
           this.notebook.background,
           this.camera,
         );
+        this.callbacks.onNotebookChange(this.notebook);
+      });
+    });
+
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-toggle-cover]')?.addEventListener('click', () => {
+      const current = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
+      this.notebook = {
+        ...this.notebook,
+        cover: { ...current, enabled: !current.enabled },
+        updatedAt: Date.now(),
+      };
+      this.renderPopover();
+      this.callbacks.onNotebookChange(this.notebook);
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-cover-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const current = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
+        this.notebook = {
+          ...this.notebook,
+          cover: { ...current, enabled: true, color: btn.dataset.coverColor || current.color },
+          updatedAt: Date.now(),
+        };
+        this.renderPopover();
+        this.callbacks.onNotebookChange(this.notebook);
+      });
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-cover-pattern]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const current = this.notebook.cover ?? createDefaultCover(this.notebook.mode);
+        this.notebook = {
+          ...this.notebook,
+          cover: {
+            ...current,
+            enabled: true,
+            pattern: (btn.dataset.coverPattern as CoverPattern) || current.pattern,
+          },
+          updatedAt: Date.now(),
+        };
+        this.renderPopover();
         this.callbacks.onNotebookChange(this.notebook);
       });
     });
@@ -1722,25 +2339,25 @@ export class CanvasView {
     el.style.height = '';
 
     if (edge === 'top') {
-      el.style.top = '12px';
-      el.style.left = '12px';
-      el.style.right = '12px';
-      el.style.height = '54px';
+      el.style.top = '64px';
+      el.style.left = '12%';
+      el.style.right = '12%';
+      el.style.height = '52px';
     } else if (edge === 'bottom') {
       el.style.bottom = '12px';
-      el.style.left = '12px';
-      el.style.right = '12px';
-      el.style.height = '54px';
+      el.style.left = '12%';
+      el.style.right = '12%';
+      el.style.height = '52px';
     } else if (edge === 'left') {
       el.style.left = '12px';
-      el.style.top = '16%';
-      el.style.bottom = '16%';
-      el.style.width = '60px';
+      el.style.top = '18%';
+      el.style.bottom = '14%';
+      el.style.width = '58px';
     } else {
       el.style.right = '12px';
       el.style.top = '16%';
       el.style.bottom = '16%';
-      el.style.width = '60px';
+      el.style.width = '58px';
     }
   }
 

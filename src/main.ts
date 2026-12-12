@@ -8,7 +8,7 @@ import {
   requestPersistentStorage,
   saveNotebook,
 } from './storage/db';
-import type { BackgroundSettings, Notebook, NotebookMode } from './types/note';
+import type { BackgroundSettings, Notebook, NotebookCover, NotebookMode } from './types/note';
 import { CanvasView } from './ui/canvasView';
 import { HomeView } from './ui/home';
 
@@ -102,6 +102,7 @@ async function handleCreateNotebook(options: {
   title: string;
   mode: NotebookMode;
   background: BackgroundSettings;
+  cover: NotebookCover;
 }): Promise<void> {
   const created = await createNotebook(options);
   openCanvas(created);
