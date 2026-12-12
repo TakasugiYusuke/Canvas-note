@@ -345,15 +345,12 @@ export class CanvasView {
           class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
         ></div>
 
-        <!-- iPadOS 26 / Safari 26 Liquid Glass の上端ぼかし抑止ガード -->
-        <div class="ios-top-blur-guard" aria-hidden="true"></div>
-
-        <!-- 常に上端固定：position:fixed で Safari に固定ヘッダーと正しく認識させる -->
+        <!-- 常に上端固定：standalone時はステータスバー帯の下へ安全オフセット -->
         <nav
           data-nav-pill
           aria-label="ノートナビゲーション"
           class="no-touch-zoom fixed top-0 left-0 right-0 z-20 border-b flex items-center justify-between gap-2 px-3"
-          style="min-height: 44px; background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
+          style="padding-top: var(--safe-top); min-height: calc(44px + var(--safe-top)); background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
         ></nav>
 
         <!-- 4辺可動フローティング描画ツールバー（ソリッド背景・内容幅ぴったり） -->
@@ -1303,8 +1300,8 @@ export class CanvasView {
 
     const pad = '12px';
     if (this.dockEdge === 'top') {
-      // 上端固定ヘッダー（44px）のすぐ下・中央にスッキリ配置
-      el.style.top = `calc(54px + env(safe-area-inset-top, 0px))`;
+      // 上端固定ヘッダーのすぐ下・中央にスッキリ配置
+      el.style.top = `calc(54px + var(--safe-top))`;
       el.style.left = '50%';
       el.style.transform = 'translateX(-50%)';
       el.style.maxWidth = 'calc(100vw - 24px)';
@@ -1334,13 +1331,13 @@ export class CanvasView {
 
     // 用紙・表紙設定は常に右上ヘッダー直下に出す
     if (this.activePopover === 'bg') {
-      el.style.top = 'calc(54px + env(safe-area-inset-top, 0px))';
+      el.style.top = 'calc(54px + var(--safe-top))';
       el.style.right = '12px';
       return;
     }
 
     if (this.dockEdge === 'top') {
-      el.style.top = 'calc(112px + env(safe-area-inset-top, 0px))';
+      el.style.top = 'calc(112px + var(--safe-top))';
       el.style.left = '50%';
       el.style.transform = 'translateX(-50%)';
     } else if (this.dockEdge === 'bottom') {

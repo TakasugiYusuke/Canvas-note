@@ -12,6 +12,14 @@
   --home-text-muted: #5b677a;
   --home-accent: #2563eb;
   --home-accent-hover: #1d4ed8;
+  --safe-top: 0px;
+}
+
+/* ホーム画面起動（PWA standalone）時は iPadOS 26 のステータスバーぼかし帯の下へ安全に逃がす */
+@media (display-mode: standalone) {
+  :root {
+    --safe-top: max(env(safe-area-inset-top, 0px), 24px);
+  }
 }
 
 html,
