@@ -86,6 +86,8 @@ export class SyncModal {
     const clientId = getGoogleClientId();
     const isSyncing = s.status === 'syncing';
     const isOffline = s.status === 'offline';
+    const hasClientId = clientId.length > 0;
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
     const statusLabel =
       s.status === 'synced'
@@ -98,7 +100,9 @@ export class SyncModal {
               ? '同期エラー'
               : s.linked
                 ? '連携済み（待機中）'
-                : '未連携';
+                : hasClientId
+                  ? '準備完了（未連携）'
+                  : '初回セットアップが必要';
 
     this.hostEl.innerHTML = `
       <div class="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4" data-sync-backdrop>
@@ -182,14 +186,80 @@ export class SyncModal {
                     <button
                       type="button"
                       data-connect-sync
-                      ${isSyncing || isOffline ? 'disabled' : ''}
+                      ${isSyncing || isOffline || !hasClientId ? 'disabled' : ''}
                       class="cn-btn w-full h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium ${
-                        isSyncing || isOffline ? 'opacity-50 cursor-not-allowed' : ''
+                        isSyncing || isOffline || !hasClientId ? 'opacity-45 cursor-not-allowed' : ''
                       }"
-                    >${isSyncing ? '接続中...' : 'Googleドライブと連携して同期'}</button>
+                    >${
+                      !hasClientId
+                        ? '① 下の手順でクライアントIDを保存してください'
+                        : isSyncing
+                          ? '接続中...'
+                          : 'Googleドライブと連携して同期'
+                    }</button>
                   `
               }
             </div>
+
+            <!-- 初回セットアップ手順＆クライアントID設定 -->
+            <details class="pt-3 border-t border-slate-100 text-xs" ${!hasClientId ? 'open' : ''}>
+              <summary class="cursor-pointer font-semibold text-slate-800 select-none flex items-center justify-between">
+                <span>Google連携の初回セットアップ手順</span>
+                <span class="px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                  hasClientId ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+                }">${hasClientId ? '設定済み' : '未設定'}</span>
+              </summary>
+              <div class="mt-3 space-y-3">
+                <ol class="space-y-2 text-slate-600 leading-relaxed list-decimal pl-4">
+                  <li>
+                    <a
+                      href="https://console.cloud.google.com/apis/library/drive.googleapis.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-blue-600 underline font-medium"
+                    >Google Cloud Console</a>
+                    でプロジェクトを作成し、<strong>Google Drive API</strong> を「有効にする」。
+                  </li>
+                  <li>
+                    「OAuth 同意画面」で <strong>外部</strong> を選び、アプリ名（CanvasNote）を入力。<strong>テストユーザー</strong>に自分の Gmail を追加（個人利用なら審査不要）。
+                  </li>
+                  <li>
+                    「認証情報」→「OAuth クライアント ID」→ 種類は <strong>ウェブ アプリケーション</strong> を選択。
+                  </li>
+                  <li>
+                    「<strong>承認済みの JavaScript 生成元</strong>」に下のURLを追加（リダイレクトURIは空欄でOK）：
+                    <div class="mt-1 flex items-center gap-1.5">
+                      <code class="flex-1 min-w-0 px-2 py-1 rounded bg-slate-100 text-slate-800 text-[11px] truncate">${escapeHtml(currentOrigin)}</code>
+                      <button
+                        type="button"
+                        data-copy-origin="${escapeHtml(currentOrigin)}"
+                        class="cn-btn px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-50 shrink-0"
+                      >コピー</button>
+                    </div>
+                  </li>
+                  <li>
+                    発行された <strong>クライアントID</strong> を下に貼って「保存」→ 上の連携ボタンを押す。
+                  </li>
+                </ol>
+
+                <form data-client-id-form class="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    data-client-id-input
+                    value="${escapeHtml(clientId)}"
+                    placeholder="1234567890-xxxx.apps.googleusercontent.com"
+                    class="flex-1 min-w-0 h-9 px-2.5 text-xs rounded-lg border border-slate-300 focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="submit"
+                    class="cn-btn h-9 px-3.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 shrink-0"
+                  >保存</button>
+                </form>
+                <p class="text-[11px] text-slate-500">
+                  ※ GitHub リポジトリの Secrets に <code class="bg-slate-100 px-1 rounded">VITE_GOOGLE_CLIENT_ID</code> を登録しておくと、iPad/PC で毎回入力せず自動反映されます。
+                </p>
+              </div>
+            </details>
 
             <!-- 省電力自動同期トグル -->
             <div class="pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
@@ -209,31 +279,6 @@ export class SyncModal {
                 }"
               >${s.autoSyncEnabled ? 'ON' : 'OFF'}</button>
             </div>
-
-            <!-- Google OAuth クライアントID設定（環境変数未設定時や手動切替用） -->
-            <details class="pt-3 border-t border-slate-100 text-xs" ${!clientId ? 'open' : ''}>
-              <summary class="cursor-pointer font-medium text-slate-700 select-none">
-                Google OAuth クライアントID設定 ${clientId ? '（設定済み）' : '（要設定）'}
-              </summary>
-              <div class="mt-2.5 space-y-2">
-                <p class="text-slate-500 leading-relaxed">
-                  Google Cloud Console で作成した Web アプリ用 OAuth クライアントID（<code class="bg-slate-100 px-1 rounded">*.apps.googleusercontent.com</code>）を設定します。スコープは最小権限 <code class="bg-slate-100 px-1 rounded">drive.file</code> のみ使用します。
-                </p>
-                <form data-client-id-form class="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    data-client-id-input
-                    value="${escapeHtml(clientId)}"
-                    placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                    class="flex-1 min-w-0 h-8 px-2.5 text-xs rounded-lg border border-slate-300 focus:outline-none focus:border-blue-500"
-                  />
-                  <button
-                    type="submit"
-                    class="cn-btn h-8 px-3 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 shrink-0"
-                  >保存</button>
-                </form>
-              </div>
-            </details>
 
             <!-- オフラインでも使えるローカルJSONバックアップ -->
             <div class="pt-3 border-t border-slate-100 space-y-2">
@@ -285,13 +330,38 @@ export class SyncModal {
       this.callbacks.onToggleAutoSync(!this.snapshot.autoSyncEnabled);
     });
 
+    const copyOriginBtn = el.querySelector<HTMLButtonElement>('[data-copy-origin]');
+    copyOriginBtn?.addEventListener('click', () => {
+      const origin = copyOriginBtn.dataset.copyOrigin || '';
+      if (!origin) return;
+      void navigator.clipboard
+        ?.writeText(origin)
+        .then(() => {
+          this.backupMessage = `URL (${origin}) をコピーしました`;
+          this.render();
+        })
+        .catch(() => {
+          this.backupMessage = 'URLを手動でコピーしてください';
+          this.render();
+        });
+    });
+
     const form = el.querySelector<HTMLFormElement>('[data-client-id-form]');
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       const input = form.querySelector<HTMLInputElement>('[data-client-id-input]');
       if (!input) return;
-      setCustomGoogleClientId(input.value);
-      this.backupMessage = 'クライアントIDを保存しました';
+      const val = input.value.trim();
+      if (val && !val.endsWith('.apps.googleusercontent.com')) {
+        this.backupMessage =
+          'クライアントIDは「xxxx.apps.googleusercontent.com」の形式で入力してください';
+        this.render();
+        return;
+      }
+      setCustomGoogleClientId(val);
+      this.backupMessage = val
+        ? 'クライアントIDを保存しました。上のボタンから連携できます。'
+        : 'クライアントIDをクリアしました';
       this.render();
     });
 
