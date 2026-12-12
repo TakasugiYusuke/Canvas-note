@@ -54,8 +54,8 @@ export class StrokeStabilizer {
         continue;
       }
 
-      // 極小ノイズの間引き
-      const minStep = 0.5 + (this.strength / 90) * 1.2;
+      // 極小ノイズのみ間引き（「う」の点など短い画を潰さない繊細な閾値）
+      const minStep = 0.25 + (this.strength / 90) * 0.45;
       if (dist < minStep) {
         continue;
       }

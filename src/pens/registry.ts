@@ -36,28 +36,39 @@ function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke):
   ctx.stroke();
 }
 
-/** 筆圧を線幅へ自然に反映するセグメント描画（ミリペン・えんぴつ向け） */
+/** Apple Pencil の通常筆記筆圧（0.2〜0.6）に合わせて自然な線幅を算出する */
+function widthFromPressure(baseWidth: number, pressure: number): number {
+  const clamped = Math.min(1, Math.max(0.05, pressure));
+  // 0.78 〜 1.16 の落ち着いた強弱（短い点だけ極端に太く／長い線だけ細くなるのを防ぐ）
+  return Math.max(0.5, baseWidth * (0.78 + clamped * 0.38));
+}
+
+/** 筆圧を線幅へ自然に反映するセグメント描画（ミリペン向け） */
 function drawPressureSensitive(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   const { points } = stroke;
   if (points.length === 1) {
     const p = points[0];
-    const r = Math.max(0.5, (stroke.width * (0.6 + p.pressure * 0.8)) * 0.5);
+    const r = widthFromPressure(stroke.width, p.pressure) * 0.5;
     ctx.beginPath();
     ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
 
-  // 筆圧差がほとんどない場合（マウス・一定筆圧）は高速パス
   let minP = 1;
   let maxP = 0;
+  let sumP = 0;
   for (let i = 0; i < points.length; i++) {
     const pr = points[i].pressure;
     if (pr < minP) minP = pr;
     if (pr > maxP) maxP = pr;
+    sumP += pr;
   }
+
+  // 筆圧差が小さい場合（マウスや短い点）も、平均筆圧で同じ計算式を使って太さを完全一致させる
   if (maxP - minP < 0.04) {
-    drawSmoothConstantWidth(ctx, stroke);
+    const avgWidth = widthFromPressure(stroke.width, sumP / points.length);
+    drawSmoothConstantWidth(ctx, { ...stroke, width: avgWidth });
     return;
   }
 
@@ -65,7 +76,7 @@ function drawPressureSensitive(ctx: CanvasRenderingContext2D, stroke: Stroke): v
     const prev = points[i - 1];
     const curr = points[i];
     const avgP = (prev.pressure + curr.pressure) * 0.5;
-    ctx.lineWidth = Math.max(0.5, stroke.width * (0.55 + avgP * 0.9));
+    ctx.lineWidth = widthFromPressure(stroke.width, avgP);
     ctx.beginPath();
     ctx.moveTo(prev.x, prev.y);
     ctx.lineTo(curr.x, curr.y);
