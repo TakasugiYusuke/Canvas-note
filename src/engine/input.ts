@@ -14,7 +14,7 @@ export interface CanvasInputCallbacks {
   onCameraCommit?: (nextCamera: CameraState) => void;
   onStrokeStart: (point: StrokePoint, pointerType: string) => void;
   onStrokeMove: (points: StrokePoint[]) => void;
-  onStrokeEnd: () => void;
+  onStrokeEnd: (finalPoint?: StrokePoint) => void;
   onStrokeCancel: () => void;
   /** ポップオーバー等が開いているとき true を返して閉じ、キャンバス操作を抑止する */
   onBeforeCanvasPointerDown?: () => boolean;
@@ -71,6 +71,8 @@ export class CanvasInputController {
 
   private drawingPointerId: number | null = null;
   private activePenPointerId: number | null = null;
+  /** ストローク中の前回サンプル時刻（Safari の同一 coalesced タイムスタンプ補間用） */
+  private lastStrokeSampleTime = 0;
   /** 最後に Apple Pencil の接地・ホバー・離脱を検知した時刻（パームクールダウン用） */
   private lastPenActivityTime = 0;
   /** パーム判定またはメニュー閉じで無視中の pointerId 集合 */
@@ -243,17 +245,35 @@ export class CanvasInputController {
     };
   }
 
-  private toStrokePoint(e: PointerEvent): StrokePoint {
-    const local = this.getLocalPoint(e.clientX, e.clientY);
-    const world = screenToWorld(this.callbacks.getCamera(), local.x, local.y);
-    const rawPressure = e.pointerType === 'pen' ? e.pressure : 0.5;
-    const pressure = rawPressure > 0 ? Math.min(1, Math.max(0.05, rawPressure)) : 0.5;
+  private toStrokePointWithContext(
+    e: PointerEvent,
+    rect: DOMRect,
+    camera: CameraState,
+    timestampOverride?: number,
+  ): StrokePoint {
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const world = screenToWorld(camera, localX, localY);
+
+    let pressure = 0.5;
+    if (e.pointerType === 'pen') {
+      // Apple Pencil は接地直前・離脱直前に 0 を返すことがあるため、0.5 へ強制ジャンプさせず自然な最小圧に留める
+      pressure = Number.isFinite(e.pressure) ? Math.min(1, Math.max(0.02, e.pressure)) : 0.5;
+    }
+
+    const rawTs = timestampOverride ?? (e.timeStamp > 0 ? e.timeStamp : performance.now());
     return {
       x: world.x,
       y: world.y,
       pressure,
-      timestamp: e.timeStamp || Date.now(),
+      timestamp: rawTs,
     };
+  }
+
+  private toStrokePoint(e: PointerEvent): StrokePoint {
+    const rect = this.element.getBoundingClientRect();
+    const camera = this.callbacks.getCamera();
+    return this.toStrokePointWithContext(e, rect, camera);
   }
 
   private isPalmTouch(e: PointerEvent): boolean {
@@ -423,12 +443,38 @@ export class CanvasInputController {
       return;
     }
 
-    // 描画中（getCoalescedEvents で120Hz以上のサンプリングを取りこぼさない）
+    // 描画中（getCoalescedEvents で高頻度サンプリングを取得しつつ、Safari の同一 timestamp を単調補間）
     if (this.drawingPointerId === e.pointerId) {
       const coalesced =
         typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       const events = coalesced.length > 0 ? coalesced : [e];
-      const points = events.map((ev) => this.toStrokePoint(ev));
+      const rect = this.element.getBoundingClientRect();
+      const camera = this.callbacks.getCamera();
+      const count = events.length;
+      const frameEndTs = e.timeStamp > 0 ? e.timeStamp : performance.now();
+      const prevTs = this.lastStrokeSampleTime > 0 ? this.lastStrokeSampleTime : frameEndTs - 4.17;
+      const nominalStep = 1000 / 240; // Apple Pencil 240Hz 相当 (~4.17ms)
+
+      const points: StrokePoint[] = new Array(count);
+      let runningTs = prevTs;
+
+      for (let i = 0; i < count; i++) {
+        const ev = events[i];
+        const evTs = ev.timeStamp > 0 ? ev.timeStamp : 0;
+        let ts: number;
+        if (evTs > runningTs + 0.25) {
+          ts = evTs;
+        } else if (frameEndTs > prevTs + 0.5) {
+          // 同一タイムスタンプの coalesced バッチを前フレーム〜現フレーム間で均等配分
+          ts = prevTs + ((frameEndTs - prevTs) * (i + 1)) / count;
+        } else {
+          ts = runningTs + nominalStep;
+        }
+        runningTs = ts;
+        points[i] = this.toStrokePointWithContext(ev, rect, camera, ts);
+      }
+
+      this.lastStrokeSampleTime = runningTs;
       this.callbacks.onStrokeMove(points);
     }
   };
@@ -513,8 +559,21 @@ export class CanvasInputController {
       if (cancelled) {
         this.callbacks.onStrokeCancel();
       } else {
-        this.callbacks.onStrokeEnd();
+        // pointerup 時の最終座標・筆圧を取りこぼさない（速い「払い」の先端切れ防止）
+        const finalTs = Math.max(
+          this.lastStrokeSampleTime + 1,
+          e.timeStamp > 0 ? e.timeStamp : performance.now(),
+        );
+        const rect = this.element.getBoundingClientRect();
+        const finalPt = this.toStrokePointWithContext(
+          e,
+          rect,
+          this.callbacks.getCamera(),
+          finalTs,
+        );
+        this.callbacks.onStrokeEnd(finalPt);
       }
+      this.lastStrokeSampleTime = 0;
     }
   }
 
@@ -563,7 +622,9 @@ export class CanvasInputController {
     } catch {
       // ignore
     }
-    this.callbacks.onStrokeStart(this.toStrokePoint(e), e.pointerType);
+    const firstPt = this.toStrokePoint(e);
+    this.lastStrokeSampleTime = firstPt.timestamp;
+    this.callbacks.onStrokeStart(firstPt, e.pointerType);
   }
 
   private startPanning(e: PointerEvent): void {

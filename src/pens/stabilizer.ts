@@ -1,65 +1,56 @@
 import type { StrokePoint } from '../types/note';
 
 /**
- * 事前補正（描画中リアルタイム補正）のアルゴリズム種別
- * - 'one-euro': 1ユーロフィルタ（速度適応ローパス：遅いときは震えを抑え、速書きは低遅延）
- * - 'weighted': 加重移動平均（Procreate / クリスタ標準に近い滑らかなカーブ補正）
- * - 'rope': 引っ張り糸（Pull-String / SAI・Lazy Nezumi風：仮想の糸で引き、震えゼロ＆角を保持）
+ * 手ブレ補正モード（ibisPaint / Goodnotes 型の直感的な3択）
+ * - 'off': 補正なし（完全生入力・遅延ゼロ）
+ * - 'realtime': リアルタイム（書きながら補正・漢字の折れ角リセット付き）
+ * - 'after': あとから（描画中は遅延ゼロ・ペン離し後に角を保ったまま Savitzky-Golay 整形）
  */
-export type PreStabilizerMode = 'one-euro' | 'weighted' | 'rope';
+export type StabilizerMode = 'off' | 'realtime' | 'after';
 
 export interface StabilizerConfig {
-  /** 事前補正アルゴリズム */
-  preMode: PreStabilizerMode;
-  /** 事前補正の強さ（0 〜 90） */
-  preStrength: number;
-  /** 事後補正（ペン離し後・角保護スムージング）の強さ（0 〜 90） */
-  postStrength: number;
+  mode: StabilizerMode;
+  /** 補正の強さ（0 〜 100） */
+  strength: number;
 }
 
 export const DEFAULT_STABILIZER_CONFIG: StabilizerConfig = {
-  preMode: 'one-euro',
-  preStrength: 35,
-  postStrength: 25,
+  mode: 'realtime',
+  strength: 30,
 };
 
 export function clampStrength(value: number): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.min(90, Math.max(0, Math.round(value)));
+  return Math.min(100, Math.max(0, Math.round(value)));
 }
 
 /**
- * 事前補正（描画中）と事後補正（ペン離し後）を独立制御できる手ブレ補正エンジン。
+ * 日本語手書き（漢字の折れ・跳ね・止め）に最適化したズーム非依存手ブレ補正エンジン。
  */
 export class StrokeStabilizer {
   private config: StabilizerConfig;
 
+  private zoom = 1;
   private outputPoints: StrokePoint[] = [];
-  private rawWindow: StrokePoint[] = [];
-  private latestRawPoint: StrokePoint | null = null;
 
-  // One Euro Filter 内部状態
+  // リアルタイム補正用の独立した連続フィルタ状態（間引き処理と分離）
+  private filtX = 0;
+  private filtY = 0;
+  private filtP = 0.5;
   private prevRawX = 0;
   private prevRawY = 0;
   private prevRawTime = 0;
-  private smoothedDx = 0;
-  private smoothedDy = 0;
+  private smoothedVx = 0;
+  private smoothedVy = 0;
+  private lastDirX = 0;
+  private lastDirY = 0;
+  private hasLastDir = false;
 
-  constructor(initial?: Partial<StabilizerConfig> | number) {
-    if (typeof initial === 'number') {
-      const s = clampStrength(initial);
-      this.config = {
-        preMode: 'one-euro',
-        preStrength: s,
-        postStrength: Math.round(s * 0.5),
-      };
-    } else {
-      this.config = {
-        preMode: initial?.preMode ?? DEFAULT_STABILIZER_CONFIG.preMode,
-        preStrength: clampStrength(initial?.preStrength ?? DEFAULT_STABILIZER_CONFIG.preStrength),
-        postStrength: clampStrength(initial?.postStrength ?? DEFAULT_STABILIZER_CONFIG.postStrength),
-      };
-    }
+  constructor(initial?: Partial<StabilizerConfig>) {
+    this.config = {
+      mode: initial?.mode ?? DEFAULT_STABILIZER_CONFIG.mode,
+      strength: clampStrength(initial?.strength ?? DEFAULT_STABILIZER_CONFIG.strength),
+    };
   }
 
   public getConfig(): StabilizerConfig {
@@ -68,216 +59,159 @@ export class StrokeStabilizer {
 
   public setConfig(next: Partial<StabilizerConfig>): void {
     this.config = {
-      preMode: next.preMode ?? this.config.preMode,
-      preStrength:
-        next.preStrength !== undefined ? clampStrength(next.preStrength) : this.config.preStrength,
-      postStrength:
-        next.postStrength !== undefined
-          ? clampStrength(next.postStrength)
-          : this.config.postStrength,
+      mode: next.mode ?? this.config.mode,
+      strength: next.strength !== undefined ? clampStrength(next.strength) : this.config.strength,
     };
   }
 
-  /** ストローク開始 */
-  public begin(firstPoint: StrokePoint): StrokePoint[] {
+  /** ストローク開始（zoom を渡すことで全計算を画面px基準に正規化） */
+  public begin(firstPoint: StrokePoint, zoom = 1): StrokePoint[] {
+    this.zoom = Math.max(0.1, zoom);
     this.outputPoints = [{ ...firstPoint }];
-    this.rawWindow = [{ ...firstPoint }];
-    this.latestRawPoint = { ...firstPoint };
 
+    this.filtX = firstPoint.x;
+    this.filtY = firstPoint.y;
+    this.filtP = firstPoint.pressure;
     this.prevRawX = firstPoint.x;
     this.prevRawY = firstPoint.y;
     this.prevRawTime = firstPoint.timestamp;
-    this.smoothedDx = 0;
-    this.smoothedDy = 0;
+    this.smoothedVx = 0;
+    this.smoothedVy = 0;
+    this.lastDirX = 0;
+    this.lastDirY = 0;
+    this.hasLastDir = false;
 
-    return this.getLivePoints();
+    return this.outputPoints;
   }
 
   /** 新しいサンプリング点列を追加し、リアルタイム描画用点列を返す */
   public push(rawPoints: StrokePoint[]): StrokePoint[] {
-    const { preMode, preStrength } = this.config;
+    const { mode, strength } = this.config;
+    const minEmitWorld = 0.45 / this.zoom;
 
     for (const raw of rawPoints) {
-      this.latestRawPoint = { ...raw };
-
       if (this.outputPoints.length === 0) {
-        this.outputPoints.push({ ...raw });
-        this.rawWindow.push({ ...raw });
-        this.prevRawX = raw.x;
-        this.prevRawY = raw.y;
-        this.prevRawTime = raw.timestamp;
+        this.begin(raw, this.zoom);
         continue;
       }
 
       const prevOut = this.outputPoints[this.outputPoints.length - 1];
-      const distFromOut = Math.hypot(raw.x - prevOut.x, raw.y - prevOut.y);
 
-      // 事前補正 0% は生座標そのまま（完全ゼロ遅延）
-      if (preStrength <= 0) {
-        if (distFromOut >= 0.35) {
+      // オフ / あとからモード / 強さ0% → 描画中は遅延ゼロの生座標
+      if (mode === 'off' || mode === 'after' || strength <= 0) {
+        if (Math.hypot(raw.x - prevOut.x, raw.y - prevOut.y) >= minEmitWorld) {
           this.outputPoints.push({ ...raw });
         }
         continue;
       }
 
-      if (preMode === 'rope') {
-        this.pushRope(raw, prevOut, preStrength);
-      } else if (preMode === 'weighted') {
-        this.pushWeighted(raw, prevOut, preStrength);
-      } else {
-        this.pushOneEuro(raw, prevOut, preStrength);
-      }
+      // リアルタイムモード：画面px基準の速度適応フィルタ＋漢字の折れ角リセット
+      this.pushRealtimeCornerAware(raw, prevOut, strength, minEmitWorld);
     }
 
-    return this.getLivePoints();
+    return this.outputPoints;
   }
 
-  /** 1. One Euro Filter（速度適応ローパスフィルタ） */
-  private pushOneEuro(raw: StrokePoint, prevOut: StrokePoint, strength: number): void {
-    const dtMs = Math.max(1, raw.timestamp - this.prevRawTime);
-    const dt = dtMs / 1000; // 秒
-    const dxRaw = (raw.x - this.prevRawX) / dt;
-    const dyRaw = (raw.y - this.prevRawY) / dt;
+  private pushRealtimeCornerAware(
+    raw: StrokePoint,
+    prevOut: StrokePoint,
+    strength: number,
+    minEmitWorld: number,
+  ): void {
+    const dtSec = Math.max(0.002, (raw.timestamp - this.prevRawTime) / 1000);
+    const rawDxWorld = raw.x - this.prevRawX;
+    const rawDyWorld = raw.y - this.prevRawY;
+    const rawStepScreen = Math.hypot(rawDxWorld, rawDyWorld) * this.zoom;
+
+    // 画面px基準の速度（px/sec）を計算
+    const vx = (rawDxWorld * this.zoom) / dtSec;
+    const vy = (rawDyWorld * this.zoom) / dtSec;
+    const dAlpha = smoothingFactor(dtSec, 2.0);
+    this.smoothedVx += (vx - this.smoothedVx) * dAlpha;
+    this.smoothedVy += (vy - this.smoothedVy) * dAlpha;
+    const speedScreen = Math.hypot(this.smoothedVx, this.smoothedVy);
+
+    // 折れ角検出（画面上で1.5px以上動いたときの方向転換角）
+    let cornerBoost = 0;
+    if (rawStepScreen >= 1.5) {
+      const dirX = rawDxWorld / (rawStepScreen / this.zoom);
+      const dirY = rawDyWorld / (rawStepScreen / this.zoom);
+      if (this.hasLastDir) {
+        const cosTheta = this.lastDirX * dirX + this.lastDirY * dirY;
+        // 45°以上急に曲がった（漢字の「折れ」や「跳ね」）→ 追従を一気に強めて角を潰さない
+        if (cosTheta < 0.7) {
+          cornerBoost = Math.min(1, (0.7 - cosTheta) / 1.0);
+        }
+      }
+      this.lastDirX = dirX;
+      this.lastDirY = dirY;
+      this.hasLastDir = true;
+    }
+
     this.prevRawX = raw.x;
     this.prevRawY = raw.y;
     this.prevRawTime = raw.timestamp;
 
-    // 速度のローパス平滑化（dCutoff = 1.0Hz）
-    const dAlpha = smoothingFactor(dt, 1.0);
-    this.smoothedDx = this.smoothedDx + (dxRaw - this.smoothedDx) * dAlpha;
-    this.smoothedDy = this.smoothedDy + (dyRaw - this.smoothedDy) * dAlpha;
-    const speed = Math.hypot(this.smoothedDx, this.smoothedDy); // px/sec
+    // 手書き向けにチューニングした One Euro 係数（画面px基準）
+    const t = strength / 100; // 0..1
+    const minCutoff = 7.5 - t * 5.8; // 7.5Hz -> 1.7Hz（高めで文字のキレを保つ）
+    const beta = 0.018 * (1 - t * 0.45);
+    const cutoff = minCutoff + beta * speedScreen;
+    let alpha = smoothingFactor(dtSec, cutoff);
 
-    // strength が高いほど minCutoff を下げて低速時のブレを強く抑え、beta で高速時の遅延を抑える
-    const t = strength / 90; // 0..1
-    const minCutoff = 6.0 * (1 - t * 0.85); // 6.0Hz -> 0.9Hz
-    const beta = 0.008 * (1 - t * 0.55); // 高速時の追従ゲイン
-    const cutoff = minCutoff + beta * speed;
-    const alpha = smoothingFactor(dt, cutoff);
-
-    const nextX = prevOut.x + (raw.x - prevOut.x) * alpha;
-    const nextY = prevOut.y + (raw.y - prevOut.y) * alpha;
-    if (Math.hypot(nextX - prevOut.x, nextY - prevOut.y) < 0.3) return;
-
-    this.outputPoints.push({
-      x: nextX,
-      y: nextY,
-      pressure: prevOut.pressure + (raw.pressure - prevOut.pressure) * 0.6,
-      timestamp: raw.timestamp,
-    });
-  }
-
-  /** 2. 加重移動平均（Procreate / クリスタ標準に近い滑らかなカーブ補正） */
-  private pushWeighted(raw: StrokePoint, prevOut: StrokePoint, strength: number): void {
-    const windowSize = Math.max(2, Math.round(2 + (strength / 90) * 10)); // 2 〜 12 点
-    this.rawWindow.push({ ...raw });
-    if (this.rawWindow.length > windowSize) {
-      this.rawWindow.shift();
+    // 折れ角では alpha を大きく引き上げて角をシャープに残す
+    if (cornerBoost > 0) {
+      alpha = Math.min(0.95, alpha + (1 - alpha) * cornerBoost * 0.72);
     }
 
-    let sumW = 0;
-    let wx = 0;
-    let wy = 0;
-    let wp = 0;
-    const len = this.rawWindow.length;
-    for (let i = 0; i < len; i++) {
-      // 新しい点ほど重い線形重み（追従性と滑らかさのバランス）
-      const w = i + 1;
-      const pt = this.rawWindow[i];
-      wx += pt.x * w;
-      wy += pt.y * w;
-      wp += pt.pressure * w;
-      sumW += w;
+    this.filtX += (raw.x - this.filtX) * alpha;
+    this.filtY += (raw.y - this.filtY) * alpha;
+    this.filtP += (raw.pressure - this.filtP) * Math.min(0.85, alpha + 0.25);
+
+    if (Math.hypot(this.filtX - prevOut.x, this.filtY - prevOut.y) >= minEmitWorld) {
+      this.outputPoints.push({
+        x: this.filtX,
+        y: this.filtY,
+        pressure: this.filtP,
+        timestamp: raw.timestamp,
+      });
     }
-
-    const nextX = wx / sumW;
-    const nextY = wy / sumW;
-    if (Math.hypot(nextX - prevOut.x, nextY - prevOut.y) < 0.35) return;
-
-    this.outputPoints.push({
-      x: nextX,
-      y: nextY,
-      pressure: wp / sumW,
-      timestamp: raw.timestamp,
-    });
   }
 
-  /** 3. 引っ張り糸（Pull-String / Rope：仮想の糸がピンと張ったときだけ描画点を引っ張る） */
-  private pushRope(raw: StrokePoint, prevOut: StrokePoint, strength: number): void {
-    // 糸の長さ（ワールド px）: strength 10 -> ~2.5px, 50 -> ~10px, 90 -> ~22px
-    const ropeLength = 1.5 + Math.pow(strength / 90, 1.35) * 21;
-    const dx = raw.x - prevOut.x;
-    const dy = raw.y - prevOut.y;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist <= ropeLength) {
-      return;
-    }
-
-    const moveDist = dist - ropeLength;
-    const ratio = moveDist / dist;
-    const nextX = prevOut.x + dx * ratio;
-    const nextY = prevOut.y + dy * ratio;
-
-    if (Math.hypot(nextX - prevOut.x, nextY - prevOut.y) < 0.35) return;
-
-    this.outputPoints.push({
-      x: nextX,
-      y: nextY,
-      pressure: prevOut.pressure + (raw.pressure - prevOut.pressure) * 0.65,
-      timestamp: raw.timestamp,
-    });
-  }
-
-  /** 描画中のプレビュー点列（事前補正がそのまま見えるように余計な直線接続を行わない） */
-  public getLivePoints(): StrokePoint[] {
-    return this.outputPoints;
-  }
-
-  /** ペン離し時の確定処理：事後補正（コーナー保護付きスムージング）を適用して返す */
-  public finish(): StrokePoint[] {
-    if (this.outputPoints.length === 0) {
-      return [];
-    }
-
-    const points = [...this.outputPoints];
-
-    // 引っ張り糸以外のモードでは終点のわずかな取りこぼしを自然に閉じる
-    if (
-      this.config.preMode !== 'rope' &&
-      this.config.preStrength > 0 &&
-      this.latestRawPoint &&
-      points.length >= 2
-    ) {
-      const last = points[points.length - 1];
-      const d = Math.hypot(this.latestRawPoint.x - last.x, this.latestRawPoint.y - last.y);
-      if (d >= 0.8 && d <= 18) {
-        points.push({
-          x: last.x + (this.latestRawPoint.x - last.x) * 0.65,
-          y: last.y + (this.latestRawPoint.y - last.y) * 0.65,
-          pressure: this.latestRawPoint.pressure,
-          timestamp: this.latestRawPoint.timestamp,
-        });
+  /** ペン離し時の確定処理 */
+  public finish(finalPoint?: StrokePoint): StrokePoint[] {
+    if (finalPoint && this.outputPoints.length > 0) {
+      const last = this.outputPoints[this.outputPoints.length - 1];
+      const distScreen = Math.hypot(finalPoint.x - last.x, finalPoint.y - last.y) * this.zoom;
+      if (distScreen >= 0.4) {
+        if (this.config.mode === 'realtime' && this.config.strength > 0) {
+          // リアルタイム補正時は終点へ滑らかに接続（払い先端の途切れ防止）
+          this.outputPoints.push({
+            x: last.x + (finalPoint.x - last.x) * 0.85,
+            y: last.y + (finalPoint.y - last.y) * 0.85,
+            pressure: finalPoint.pressure,
+            timestamp: finalPoint.timestamp,
+          });
+        } else {
+          this.outputPoints.push({ ...finalPoint });
+        }
       }
     }
 
+    const points = [...this.outputPoints];
+    const currentZoom = this.zoom;
     this.reset();
 
-    if (this.config.postStrength <= 0 || points.length <= 2) {
+    if (this.config.mode !== 'after' || this.config.strength <= 0 || points.length <= 3) {
       return points;
     }
 
-    // 事後補正：漢字の折れ角（コーナー）を保護しつつ曲線のガタつきだけを滑らかに整える
-    const t = this.config.postStrength / 90; // 0..1
-    const passes = Math.max(1, Math.round(1 + t * 4)); // 1 〜 5 パス
-    const weight = 0.22 + t * 0.32;
-    return smoothPointsCornerPreserving(points, passes, weight);
+    return applyAfterCorrection(points, this.config.strength, currentZoom);
   }
 
   public reset(): void {
     this.outputPoints = [];
-    this.rawWindow = [];
-    this.latestRawPoint = null;
+    this.hasLastDir = false;
   }
 }
 
@@ -287,58 +221,200 @@ function smoothingFactor(dtSec: number, cutoffHz: number): number {
 }
 
 /**
- * コーナー保護付き加重スムージング。
- * 前後セグメントの角度が大きく折れ曲がる点（漢字の折れ・角など）は
- * スムージング重みを自動減衰させ、角を丸めずに直線・曲線のブレだけを整える。
+ * あとから補正（事後補正）：
+ * 1. 漢字の折れ角（> 42°）を検出してサブチェーンに分割（角を100%ピン留め）
+ * 2. 各サブチェーンを画面px基準で等間隔リサンプリング（Arc-Length Resampling）
+ * 3. ゼロ位相 2次 Savitzky-Golay フィルタで曲率・輪郭を縮めずにガタつきだけ除去
  */
-function smoothPointsCornerPreserving(
+function applyAfterCorrection(
+  points: StrokePoint[],
+  strength: number,
+  zoom: number,
+): StrokePoint[] {
+  const t = strength / 100; // 0..1
+  const cornerIndices = detectCorners(points, zoom);
+
+  const result: StrokePoint[] = [];
+  for (let s = 0; s < cornerIndices.length - 1; s++) {
+    const startIdx = cornerIndices[s];
+    const endIdx = cornerIndices[s + 1];
+    const segment = points.slice(startIdx, endIdx + 1);
+
+    let processed: StrokePoint[];
+    if (segment.length <= 3) {
+      processed = segment;
+    } else {
+      // 画面上で約 1.6px 間隔に等間隔リサンプリング
+      const spacingWorld = 1.6 / Math.max(0.1, zoom);
+      const resampled = resampleByArcLength(segment, spacingWorld);
+      const passes = t >= 0.7 ? 3 : t >= 0.35 ? 2 : 1;
+      const blend = 0.35 + t * 0.65;
+      processed = applySavitzkyGolay(resampled, passes, blend);
+    }
+
+    if (result.length > 0 && processed.length > 0) {
+      // 結合点の重複を避ける
+      result.push(...processed.slice(1));
+    } else {
+      result.push(...processed);
+    }
+  }
+
+  return result.length > 0 ? result : points;
+}
+
+/** 画面px基準で前後ウィンドウの方向角を比較し、鋭角コーナー（漢字の折れ角）のインデックスを返す */
+function detectCorners(points: StrokePoint[], zoom: number): number[] {
+  const n = points.length;
+  const corners: number[] = [0];
+  const lookWorld = 4.5 / Math.max(0.1, zoom); // 画面上で約 4.5px 前後の方向を比較
+
+  for (let i = 1; i < n - 1; i++) {
+    // 後ろ方向へ lookWorld 以上離れた点を探す
+    let backIdx = i - 1;
+    let backDist = 0;
+    while (backIdx > 0) {
+      backDist += Math.hypot(
+        points[backIdx + 1].x - points[backIdx].x,
+        points[backIdx + 1].y - points[backIdx].y,
+      );
+      if (backDist >= lookWorld) break;
+      backIdx--;
+    }
+
+    // 前方向へ lookWorld 以上離れた点を探す
+    let fwdIdx = i + 1;
+    let fwdDist = 0;
+    while (fwdIdx < n - 1) {
+      fwdDist += Math.hypot(
+        points[fwdIdx].x - points[fwdIdx - 1].x,
+        points[fwdIdx].y - points[fwdIdx - 1].y,
+      );
+      if (fwdDist >= lookWorld) break;
+      fwdIdx++;
+    }
+
+    const v1x = points[i].x - points[backIdx].x;
+    const v1y = points[i].y - points[backIdx].y;
+    const v2x = points[fwdIdx].x - points[i].x;
+    const v2y = points[fwdIdx].y - points[i].y;
+    const l1 = Math.hypot(v1x, v1y);
+    const l2 = Math.hypot(v2x, v2y);
+    if (l1 < 0.001 || l2 < 0.001) continue;
+
+    const cosTheta = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
+    // 42°以上曲がる点をコーナー候補とする（cos(42°) ≈ 0.74）
+    if (cosTheta < 0.74) {
+      // 近接した連続コーナーは最も鋭い1点に集約
+      const prevCorner = corners[corners.length - 1];
+      const distFromPrev =
+        Math.hypot(points[i].x - points[prevCorner].x, points[i].y - points[prevCorner].y) * zoom;
+      if (distFromPrev >= 4) {
+        corners.push(i);
+      }
+    }
+  }
+
+  if (corners[corners.length - 1] !== n - 1) {
+    corners.push(n - 1);
+  }
+  return corners;
+}
+
+/** 累積弧長（Arc-Length）に基づく等間隔リサンプリング（始点・終点は厳密保持） */
+function resampleByArcLength(points: StrokePoint[], spacing: number): StrokePoint[] {
+  const n = points.length;
+  if (n <= 2 || spacing <= 0) return points;
+
+  const cumLen = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    cumLen[i] =
+      cumLen[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  const totalLen = cumLen[n - 1];
+  if (totalLen < spacing * 2) return points;
+
+  const steps = Math.max(2, Math.round(totalLen / spacing));
+  const actualStep = totalLen / steps;
+  const out: StrokePoint[] = [{ ...points[0] }];
+
+  let segIdx = 0;
+  for (let k = 1; k < steps; k++) {
+    const targetS = k * actualStep;
+    while (segIdx < n - 2 && cumLen[segIdx + 1] < targetS) {
+      segIdx++;
+    }
+    const segStart = cumLen[segIdx];
+    const segEnd = cumLen[segIdx + 1];
+    const ratio = segEnd > segStart ? (targetS - segStart) / (segEnd - segStart) : 0;
+    const a = points[segIdx];
+    const b = points[segIdx + 1];
+    out.push({
+      x: a.x + (b.x - a.x) * ratio,
+      y: a.y + (b.y - a.y) * ratio,
+      pressure: a.pressure + (b.pressure - a.pressure) * ratio,
+      timestamp: a.timestamp + (b.timestamp - a.timestamp) * ratio,
+    });
+  }
+
+  out.push({ ...points[n - 1] });
+  return out;
+}
+
+/**
+ * ゼロ位相 2次多項式 Savitzky-Golay フィルタ（5点窓: [-3, 12, 17, 12, -3] / 35）。
+ * 単純移動平均と異なり、カーブの膨らみを縮めず曲率を保持したまま微細な震えだけを除去する。
+ */
+function applySavitzkyGolay(
   points: StrokePoint[],
   passes: number,
-  maxWeight: number,
+  blend: number,
 ): StrokePoint[] {
+  if (points.length < 5) return points;
   let current = points;
 
   for (let pass = 0; pass < passes; pass++) {
-    const next: StrokePoint[] = [current[0]];
+    const n = current.length;
+    const next: StrokePoint[] = new Array(n);
+    next[0] = current[0];
+    next[n - 1] = current[n - 1];
 
-    for (let i = 1; i < current.length - 1; i++) {
-      const prev = current[i - 1];
-      const curr = current[i];
-      const after = current[i + 1];
+    // 端から1つ内側（i=1, n-2）は軽い3点ブレンド
+    next[1] = blendPoint(
+      current[1],
+      (current[0].x + current[1].x * 2 + current[2].x) * 0.25,
+      (current[0].y + current[1].y * 2 + current[2].y) * 0.25,
+      blend * 0.5,
+    );
+    next[n - 2] = blendPoint(
+      current[n - 2],
+      (current[n - 3].x + current[n - 2].x * 2 + current[n - 1].x) * 0.25,
+      (current[n - 3].y + current[n - 2].y * 2 + current[n - 1].y) * 0.25,
+      blend * 0.5,
+    );
 
-      const v1x = curr.x - prev.x;
-      const v1y = curr.y - prev.y;
-      const v2x = after.x - curr.x;
-      const v2y = after.y - curr.y;
-      const len1 = Math.hypot(v1x, v1y);
-      const len2 = Math.hypot(v2x, v2y);
+    for (let i = 2; i < n - 2; i++) {
+      const p0 = current[i - 2];
+      const p1 = current[i - 1];
+      const p2 = current[i];
+      const p3 = current[i + 1];
+      const p4 = current[i + 2];
 
-      let cornerFactor = 1;
-      if (len1 > 0.001 && len2 > 0.001) {
-        // cosTheta: 1.0 = まっすぐ、0.0 = 90°折れ、-1.0 = 180°折り返し
-        const cosTheta = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (len1 * len2)));
-        // 55°以上急激に曲がる角は保護して丸まらないようにする
-        if (cosTheta < 0.55) {
-          cornerFactor = Math.max(0.05, (cosTheta + 1) / 1.55) * 0.35;
-        }
-      }
-
-      const w = maxWeight * cornerFactor;
-      const avgX = (prev.x + after.x) * 0.5;
-      const avgY = (prev.y + after.y) * 0.5;
-      const avgP = (prev.pressure + after.pressure) * 0.5;
-
-      next.push({
-        x: curr.x * (1 - w) + avgX * w,
-        y: curr.y * (1 - w) + avgY * w,
-        pressure: curr.pressure * (1 - w * 0.5) + avgP * (w * 0.5),
-        timestamp: curr.timestamp,
-      });
+      const sgX = (-3 * p0.x + 12 * p1.x + 17 * p2.x + 12 * p3.x - 3 * p4.x) / 35;
+      const sgY = (-3 * p0.y + 12 * p1.y + 17 * p2.y + 12 * p3.y - 3 * p4.y) / 35;
+      next[i] = blendPoint(p2, sgX, sgY, blend);
     }
-
-    next.push(current[current.length - 1]);
     current = next;
   }
 
   return current;
+}
+
+function blendPoint(orig: StrokePoint, targetX: number, targetY: number, blend: number): StrokePoint {
+  return {
+    x: orig.x + (targetX - orig.x) * blend,
+    y: orig.y + (targetY - orig.y) * blend,
+    pressure: orig.pressure,
+    timestamp: orig.timestamp,
+  };
 }
