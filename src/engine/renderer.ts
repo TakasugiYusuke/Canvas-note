@@ -1,4 +1,4 @@
-import { getPenDefinition } from '../pens/registry';
+import { getPenDefinition, type StrokeRenderOptions } from '../pens/registry';
 import {
   resolvePageBackground,
   type Asset,
@@ -48,6 +48,12 @@ export class CanvasRenderer {
   private pendingBackground: BackgroundSettings | null = null;
   private pendingCamera: CameraState | null = null;
   private lastStaticCamera: CameraState | null = null;
+  // 1画追加時の自動差分追記判定用スナップショット
+  private lastStaticPageId: string | null = null;
+  private lastStaticBgKey: string | null = null;
+  private lastStaticStrokeCount = 0;
+  private lastStaticLastStrokeId: string | null = null;
+  private lastStaticAssetCount = 0;
   private pendingLiveStroke: Stroke | null = null;
   private pendingOverlay: LiveOverlay | null = null;
 
@@ -89,6 +95,7 @@ export class CanvasRenderer {
       canvas.style.height = `${safeHeight}px`;
     }
 
+    this.invalidateStaticSnapshot();
     this.staticDirty = true;
     this.liveDirty = true;
     this.ensureFrameScheduled();
@@ -203,9 +210,19 @@ export class CanvasRenderer {
 
     if (this.staticDirty && this.pendingPage && this.pendingBackground && this.pendingCamera) {
       this.staticDirty = false;
+      const hadInteractiveTransform = Boolean(this.staticCanvas.style.transform);
       this.clearInteractiveTransform();
-      this.drawStaticLayer(this.pendingPage, this.pendingBackground, this.pendingCamera);
-      this.lastStaticCamera = { ...this.pendingCamera };
+      const appended =
+        !hadInteractiveTransform &&
+        this.tryIncrementalStrokeAppend(
+          this.pendingPage,
+          this.pendingBackground,
+          this.pendingCamera,
+        );
+      if (!appended) {
+        this.drawStaticLayer(this.pendingPage, this.pendingBackground, this.pendingCamera);
+      }
+      this.recordStaticSnapshot(this.pendingPage, this.pendingBackground, this.pendingCamera);
     }
 
     if (this.liveDirty && this.pendingBackground && this.pendingCamera) {
@@ -217,6 +234,88 @@ export class CanvasRenderer {
         this.pendingCamera,
       );
     }
+  }
+
+  private invalidateStaticSnapshot(): void {
+    this.lastStaticPageId = null;
+    this.lastStaticBgKey = null;
+    this.lastStaticStrokeCount = 0;
+    this.lastStaticLastStrokeId = null;
+    this.lastStaticAssetCount = 0;
+  }
+
+  private makeBackgroundKey(page: Page, background: BackgroundSettings): string {
+    const eff = resolvePageBackground(background, page);
+    return `${eff.theme}|${eff.pattern}|${eff.gridSize}|${page.sizePreset}|${page.width ?? 0}x${page.height ?? 0}`;
+  }
+
+  private recordStaticSnapshot(
+    page: Page,
+    background: BackgroundSettings,
+    camera: CameraState,
+  ): void {
+    this.lastStaticCamera = { ...camera };
+    this.lastStaticPageId = page.id;
+    this.lastStaticBgKey = this.makeBackgroundKey(page, background);
+    this.lastStaticStrokeCount = page.strokes.length;
+    this.lastStaticLastStrokeId =
+      page.strokes.length > 0 ? page.strokes[page.strokes.length - 1].id : null;
+    this.lastStaticAssetCount = page.assets.length;
+  }
+
+  /**
+   * 前回描画状態から末尾に1ストロークだけ追加された場合は、
+   * 背景・過去ストロークの全再描画をスキップして新規1本のみ staticCanvas へ直接追記する。
+   */
+  private tryIncrementalStrokeAppend(
+    page: Page,
+    background: BackgroundSettings,
+    camera: CameraState,
+  ): boolean {
+    if (!this.lastStaticCamera || this.lastStaticPageId !== page.id) return false;
+    if (this.lastStaticAssetCount !== page.assets.length) return false;
+    if (page.strokes.length !== this.lastStaticStrokeCount + 1) return false;
+
+    if (this.lastStaticStrokeCount > 0) {
+      const prevTail = page.strokes[this.lastStaticStrokeCount - 1];
+      if (!prevTail || prevTail.id !== this.lastStaticLastStrokeId) return false;
+    }
+
+    const bgKey = this.makeBackgroundKey(page, background);
+    if (bgKey !== this.lastStaticBgKey) return false;
+
+    const base = this.lastStaticCamera;
+    const sameCamera =
+      Math.abs(base.x - camera.x) < 1e-3 &&
+      Math.abs(base.y - camera.y) < 1e-3 &&
+      Math.abs(base.zoom - camera.zoom) < 1e-4 &&
+      Math.abs((base.rotation ?? 0) - (camera.rotation ?? 0)) < 1e-4;
+    if (!sameCamera) return false;
+
+    const newStroke = page.strokes[page.strokes.length - 1];
+    if (!newStroke) return false;
+
+    const effectiveBackground = resolvePageBackground(background, page);
+    const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
+    const ctx = this.staticCtx;
+
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.applyCameraTransform(ctx, camera);
+    if (isPaged && page.width && page.height) {
+      ctx.beginPath();
+      ctx.rect(0, 0, page.width, page.height);
+      ctx.clip();
+    }
+    drawStroke(ctx, newStroke, effectiveBackground.theme, { isLive: false });
+    ctx.restore();
+
+    this.lastStats = {
+      totalStrokes: page.strokes.length,
+      renderedStrokes: this.lastStats.renderedStrokes + 1,
+      culledStrokes: this.lastStats.culledStrokes,
+    };
+    return true;
   }
 
   private applyCameraTransform(ctx: CanvasRenderingContext2D, camera: CameraState): void {
@@ -301,7 +400,7 @@ export class CanvasRenderer {
       if (!bboxIntersects(stroke.bbox, viewBounds)) {
         continue;
       }
-      drawStroke(ctx, stroke, background.theme);
+      drawStroke(ctx, stroke, effectiveBackground.theme, { isLive: false });
       rendered++;
     }
 
@@ -335,7 +434,7 @@ export class CanvasRenderer {
       this.applyCameraTransform(ctx, camera);
 
       if (activeStroke && activeStroke.points.length > 0) {
-        drawStroke(ctx, activeStroke, theme);
+        drawStroke(ctx, activeStroke, theme, { isLive: true });
       }
 
       if (overlay) {
@@ -507,6 +606,7 @@ export class CanvasRenderer {
     if (!img) {
       img = new Image();
       img.onload = () => {
+        this.invalidateStaticSnapshot();
         this.staticDirty = true;
         this.ensureFrameScheduled();
       };
@@ -527,8 +627,9 @@ export function drawStroke(
   ctx: CanvasRenderingContext2D,
   stroke: Stroke,
   theme: BackgroundTheme,
+  options?: StrokeRenderOptions,
 ): void {
   if (stroke.points.length === 0) return;
   const def = getPenDefinition(stroke.penId, stroke.penProfile);
-  def.render(ctx, stroke, theme);
+  def.render(ctx, stroke, theme, options);
 }

@@ -10,6 +10,11 @@ import { resolveInkColor } from '../ui/theme';
 
 const STORAGE_CUSTOM_PENS_KEY = 'canvasnote:customPens';
 
+export interface StrokeRenderOptions {
+  /** ライブ描画中か（true 時は終端の抜きテーパーを抑止して先端の伸縮を防ぐ） */
+  isLive?: boolean;
+}
+
 export interface PenDefinition {
   id: PenId;
   label: string;
@@ -21,7 +26,12 @@ export interface PenDefinition {
   profile?: CustomPenProfile;
   /** ツールバー表示用SVGパス */
   iconSvg: string;
-  render: (ctx: CanvasRenderingContext2D, stroke: Stroke, theme: BackgroundTheme) => void;
+  render: (
+    ctx: CanvasRenderingContext2D,
+    stroke: Stroke,
+    theme: BackgroundTheme,
+    options?: StrokeRenderOptions,
+  ) => void;
 }
 
 const PEN_ICONS: Record<BuiltinPenId, string> = {
@@ -73,6 +83,7 @@ function drawSmoothVariableWidth(
     velocitySensitivity: number;
     tipSharpness: number;
   },
+  options?: StrokeRenderOptions,
 ): void {
   const { points } = stroke;
   const n = points.length;
@@ -106,56 +117,65 @@ function drawSmoothVariableWidth(
     return;
   }
 
-  // 2. 各点の幅を計算（距離ベーステーパー＋強い平滑化で段差・暴れゼロ）
+  // 2. 各点の幅を計算（Goodnotes風の細かい漢字が潰れない均一感＋控えめな抜き）
+  const isLive = Boolean(options?.isLive);
   const widths = new Float32Array(n);
-  const startTaperLen = Math.min(totalLen * 0.18, stroke.width * (1.5 + taper * 1.2));
-  const endTaperLen = Math.min(totalLen * 0.32, stroke.width * (2.2 + taper * 3.2));
+  const safeBaseW = Math.max(0.6, stroke.width);
+  const startTaperLen = Math.min(totalLen * 0.12, safeBaseW * (0.9 + taper * 0.8));
+  const endTaperLen = Math.min(totalLen * 0.24, safeBaseW * (1.8 + taper * 2.4));
 
-  let smoothedSpeed = 0.35;
+  let smoothedSpeed = 0.2;
   let smoothedPressure = points[0].pressure;
-  let prevW = stroke.width * 0.9;
+  let prevW = stroke.width * 0.94;
 
   for (let i = 0; i < n; i++) {
     const curr = points[i];
     if (i > 0) {
       const segDist = cumLen[i] - cumLen[i - 1];
       const dt = Math.max(2, curr.timestamp - points[i - 1].timestamp);
-      const rawSpeed = Math.min(2.2, segDist / dt);
-      smoothedSpeed = smoothedSpeed * 0.84 + rawSpeed * 0.16;
+      // ペン基準幅に対する相対速度（ズーム変更しても線の強弱が一切変化しない）
+      const rawSpeed = Math.min(1.5, segDist / (safeBaseW * dt));
+      smoothedSpeed = smoothedSpeed * 0.85 + rawSpeed * 0.15;
     }
-    smoothedPressure = smoothedPressure * 0.72 + curr.pressure * 0.28;
+    smoothedPressure = smoothedPressure * 0.74 + curr.pressure * 0.26;
 
-    const pClamped = Math.min(1, Math.max(0.08, smoothedPressure));
-    const pFactor = 1 + (pClamped - 0.42) * (0.58 * pSens);
+    const pClamped = Math.min(1, Math.max(0.1, smoothedPressure));
+    // 細かい漢字で線がボテッと潰れない上品な筆圧レンジ
+    const pFactor = 1 + (pClamped - 0.45) * (0.44 * pSens);
 
-    const speedNorm = Math.min(1, smoothedSpeed / 1.5);
-    const vFactor = 1 + (0.06 - speedNorm * 0.28) * vSens;
+    const speedNorm = Math.min(1, smoothedSpeed / 0.8);
+    const vFactor = 1 + (0.04 - speedNorm * 0.2) * vSens;
 
     let taperFactor = 1;
-    if (taper > 0.01 && totalLen > stroke.width * 1.4) {
+    // 短い点・画でのカスレを防ぐため十分な長さの画のみテーパー適用
+    if (taper > 0.01 && totalLen > safeBaseW * 3.5) {
       const distStart = cumLen[i];
-      const distEnd = totalLen - cumLen[i];
       if (startTaperLen > 0.1 && distStart < startTaperLen) {
         const u = distStart / startTaperLen;
-        taperFactor = Math.min(taperFactor, 1 - 0.22 * taper * (1 - u * (2 - u)));
+        taperFactor = Math.min(taperFactor, 1 - 0.14 * taper * (1 - u * (2 - u)));
       }
-      if (endTaperLen > 0.1 && distEnd < endTaperLen) {
-        const u = distEnd / endTaperLen;
-        taperFactor = Math.min(taperFactor, 1 - 0.56 * taper * (1 - u * (2 - u)));
+      // ライブ描画中は終端テーパーを抑止し、確定時のみ自然な「払い・抜き」を付ける
+      if (!isLive && endTaperLen > 0.1) {
+        const distEnd = totalLen - cumLen[i];
+        if (distEnd < endTaperLen) {
+          const u = distEnd / endTaperLen;
+          taperFactor = Math.min(taperFactor, 1 - 0.48 * taper * (1 - u * (2 - u)));
+        }
       }
     }
 
-    const combined = Math.max(0.58, Math.min(1.22, pFactor * vFactor)) * taperFactor;
+    const combined = Math.max(0.68, Math.min(1.16, pFactor * vFactor)) * taperFactor;
     const targetW = Math.max(0.45, stroke.width * combined);
-    const smoothW = i === 0 ? targetW : prevW * 0.62 + targetW * 0.38;
+    const smoothW = i === 0 ? targetW : prevW * 0.66 + targetW * 0.34;
     widths[i] = smoothW;
     prevW = smoothW;
   }
 
-  // 3. 二次ベジェ中点補間＋幅バッチング（ねじれ・黒点ゼロ＆高速）
+  // 3. 二次ベジェ中点補間＋幅バッチング（継ぎ目段差を低減）
   let prevMidX = points[0].x;
   let prevMidY = points[0].y;
   let batchW = (widths[0] + widths[1]) * 0.5;
+  const batchThreshold = Math.max(0.14, safeBaseW * 0.075);
 
   ctx.lineWidth = batchW;
   ctx.beginPath();
@@ -168,7 +188,7 @@ function drawSmoothVariableWidth(
     const midY = i === n - 1 ? curr.y : (prev.y + curr.y) * 0.5;
     const segW = (widths[i - 1] + widths[i]) * 0.5;
 
-    if (Math.abs(segW - batchW) > 0.12) {
+    if (Math.abs(segW - batchW) > batchThreshold) {
       ctx.stroke();
       batchW = segW;
       ctx.lineWidth = batchW;
@@ -193,6 +213,7 @@ function renderWithProfile(
     velocitySensitivity: number;
     tipSharpness: number;
   },
+  options?: StrokeRenderOptions,
 ): void {
   const color = resolveInkColor(stroke.color, theme);
   ctx.save();
@@ -223,17 +244,27 @@ function renderWithProfile(
   ctx.lineJoin = 'round';
 
   if (profile.baseStyle === 'fountain') {
-    drawSmoothVariableWidth(ctx, stroke, {
-      pressureSensitivity: profile.pressureSensitivity,
-      velocitySensitivity: profile.velocitySensitivity,
-      tipSharpness: profile.tipSharpness,
-    });
+    drawSmoothVariableWidth(
+      ctx,
+      stroke,
+      {
+        pressureSensitivity: profile.pressureSensitivity,
+        velocitySensitivity: profile.velocitySensitivity,
+        tipSharpness: profile.tipSharpness,
+      },
+      options,
+    );
   } else if (profile.pressureSensitivity > 0.05) {
-    drawSmoothVariableWidth(ctx, stroke, {
-      pressureSensitivity: profile.pressureSensitivity * 0.45,
-      velocitySensitivity: 0,
-      tipSharpness: 0.1,
-    });
+    drawSmoothVariableWidth(
+      ctx,
+      stroke,
+      {
+        pressureSensitivity: profile.pressureSensitivity * 0.45,
+        velocitySensitivity: 0,
+        tipSharpness: 0.1,
+      },
+      options,
+    );
   } else {
     drawSmoothConstantWidth(ctx, stroke);
   }
@@ -250,13 +281,13 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     defaultOpacity: 1,
     pressureSensitive: true,
     iconSvg: PEN_ICONS.fountain,
-    render(ctx, stroke, theme) {
+    render(ctx, stroke, theme, options) {
       renderWithProfile(ctx, stroke, theme, {
         baseStyle: 'fountain',
         pressureSensitivity: 0.72,
         velocitySensitivity: 0.35,
         tipSharpness: 0.55,
-      });
+      }, options);
     },
   },
 
@@ -268,13 +299,13 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     defaultOpacity: 1,
     pressureSensitive: true,
     iconSvg: PEN_ICONS.millipen,
-    render(ctx, stroke, theme) {
+    render(ctx, stroke, theme, options) {
       renderWithProfile(ctx, stroke, theme, {
         baseStyle: 'millipen',
         pressureSensitivity: 0.5,
         velocitySensitivity: 0,
         tipSharpness: 0.08,
-      });
+      }, options);
     },
   },
 
@@ -286,13 +317,13 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     defaultOpacity: 0.34,
     pressureSensitive: false,
     iconSvg: PEN_ICONS.highlighter,
-    render(ctx, stroke, theme) {
+    render(ctx, stroke, theme, options) {
       renderWithProfile(ctx, stroke, theme, {
         baseStyle: 'highlighter',
         pressureSensitivity: 0,
         velocitySensitivity: 0,
         tipSharpness: 0,
-      });
+      }, options);
     },
   },
 
@@ -304,13 +335,13 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     defaultOpacity: 1,
     pressureSensitive: false,
     iconSvg: PEN_ICONS.dashed,
-    render(ctx, stroke, theme) {
+    render(ctx, stroke, theme, options) {
       renderWithProfile(ctx, stroke, theme, {
         baseStyle: 'dashed',
         pressureSensitivity: 0,
         velocitySensitivity: 0,
         tipSharpness: 0,
-      });
+      }, options);
     },
   },
 };
@@ -328,9 +359,9 @@ function toCustomPenDefinition(profile: CustomPenProfile): PenDefinition {
     isCustom: true,
     profile,
     iconSvg: PEN_ICONS[profile.baseStyle] ?? PEN_ICONS.fountain,
-    render(ctx, stroke, theme) {
+    render(ctx, stroke, theme, options) {
       const effective = stroke.penProfile ?? profile;
-      renderWithProfile(ctx, stroke, theme, effective);
+      renderWithProfile(ctx, stroke, theme, effective, options);
     },
   };
 }

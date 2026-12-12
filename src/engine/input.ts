@@ -55,6 +55,17 @@ const PAN_START_DEADZONE_PX = 6;
 /** 2本指回転の誤爆防止デッドゾーン（ラジアン: 約10°） */
 const ROTATION_UNLOCK_RAD = (10 * Math.PI) / 180;
 
+/** ライブ描画先端用の最新 OS 予測点列（Safari 18.2+ / HTTPS、履歴には絶対保存しない） */
+let latestPredictedPoints: StrokePoint[] = [];
+
+export function getLatestPredictedPoints(): readonly StrokePoint[] {
+  return latestPredictedPoints;
+}
+
+export function clearLatestPredictedPoints(): void {
+  latestPredictedPoints = [];
+}
+
 /**
  * iPad / タッチ / スタイラス / PC すべてで快適に動くキャンバス入力コントローラ。
  * - iPad Safari で指パン・2本指ピンチ＆回転が奪われないよう touchstart/touchmove を保護
@@ -475,6 +486,31 @@ export class CanvasInputController {
       }
 
       this.lastStrokeSampleTime = runningTs;
+
+      if (typeof e.getPredictedEvents === 'function') {
+        const predictedRaw = e.getPredictedEvents();
+        if (predictedRaw.length > 0) {
+          const lastReal = points[points.length - 1];
+          const nextPred: StrokePoint[] = new Array(predictedRaw.length);
+          for (let j = 0; j < predictedRaw.length; j++) {
+            const pev = predictedRaw[j];
+            const predPt = this.toStrokePointWithContext(
+              pev,
+              rect,
+              camera,
+              runningTs + nominalStep * (j + 1),
+            );
+            predPt.pressure = lastReal ? lastReal.pressure : predPt.pressure;
+            nextPred[j] = predPt;
+          }
+          latestPredictedPoints = nextPred;
+        } else {
+          latestPredictedPoints = [];
+        }
+      } else {
+        latestPredictedPoints = [];
+      }
+
       this.callbacks.onStrokeMove(points);
     }
   };
@@ -556,6 +592,7 @@ export class CanvasInputController {
 
     if (this.drawingPointerId === e.pointerId) {
       this.drawingPointerId = null;
+      latestPredictedPoints = [];
       if (cancelled) {
         this.callbacks.onStrokeCancel();
       } else {
@@ -617,6 +654,7 @@ export class CanvasInputController {
 
   private startDrawing(e: PointerEvent): void {
     this.drawingPointerId = e.pointerId;
+    latestPredictedPoints = [];
     try {
       this.element.setPointerCapture(e.pointerId);
     } catch {
