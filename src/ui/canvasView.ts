@@ -245,7 +245,7 @@ export class CanvasView {
   private toolMode: ToolMode = 'pen';
   private penId: PenId = 'fountain';
   private penColor: string = PEN_COLORS[0].value;
-  private penWidth = 3.2;
+  private penWidth = 2.6;
   private penOpacity = 1;
   private eraserRadius: number = loadSavedEraserRadius();
   private isAddingCustomPen = false;
@@ -523,15 +523,30 @@ export class CanvasView {
         onCameraChange: (nextCamera) => {
           this.camera = nextCamera;
           this.updateZoomLabel();
+          // ピンチ・パン・回転中は GPU CSS transform で 120fps を維持し、閾値超過時のみベクター再描画
+          const appliedGpuPreview = this.renderer.applyInteractiveCamera(this.camera);
+          if (!appliedGpuPreview) {
+            this.renderer.requestStaticRender(
+              this.getActivePage(),
+              this.notebook.background,
+              this.camera,
+            );
+          }
+          if (this.activeStroke || this.selectedStrokeIds.size > 0 || this.eraserCursor) {
+            this.renderLiveNow();
+          }
+          if (this.selectedStrokeIds.size > 0) {
+            this.renderSelectionBar();
+          }
+        },
+        onCameraCommit: (nextCamera) => {
+          this.camera = nextCamera;
+          // 操作終了時に即座に高精細ベクター再描画してクッキリ戻す
           this.renderer.requestStaticRender(
             this.getActivePage(),
             this.notebook.background,
             this.camera,
           );
-          this.renderLiveNow();
-          this.renderSelectionBar();
-        },
-        onCameraCommit: (nextCamera) => {
           this.commitPageUpdate((p) => ({
             ...p,
             camera: { ...nextCamera },

@@ -47,6 +47,7 @@ export class CanvasRenderer {
   private pendingPage: Page | null = null;
   private pendingBackground: BackgroundSettings | null = null;
   private pendingCamera: CameraState | null = null;
+  private lastStaticCamera: CameraState | null = null;
   private pendingLiveStroke: Stroke | null = null;
   private pendingOverlay: LiveOverlay | null = null;
 
@@ -64,6 +65,7 @@ export class CanvasRenderer {
     }
     this.staticCtx = sCtx;
     this.liveCtx = lCtx;
+    this.staticCanvas.style.transformOrigin = '0 0';
   }
 
   /** Canvas の物理解像度を画面サイズ・DPR に合わせて更新する */
@@ -90,6 +92,57 @@ export class CanvasRenderer {
     this.staticDirty = true;
     this.liveDirty = true;
     this.ensureFrameScheduled();
+  }
+
+  /**
+   * パン・ピンチズーム・回転中の 120fps GPU プレビュー変換。
+   * 最後の確定描画カメラ（lastStaticCamera）からの相対アフィン行列を staticCanvas の CSS transform に適用し、
+   * 毎フレームの全ストローク再描画をスキップする。
+   * 画面端が大きく露出するかズーム比が2倍超になった場合は false を返し、高精細再描画を促す。
+   */
+  public applyInteractiveCamera(nextCamera: CameraState): boolean {
+    const base = this.lastStaticCamera;
+    if (!base || this.width <= 0 || this.height <= 0) {
+      return false;
+    }
+
+    const scale = nextCamera.zoom / Math.max(0.001, base.zoom);
+    if (scale < 0.55 || scale > 1.85) {
+      return false;
+    }
+
+    const dTheta = (nextCamera.rotation ?? 0) - (base.rotation ?? 0);
+    const cos = Math.cos(dTheta);
+    const sin = Math.sin(dTheta);
+
+    const a = scale * cos;
+    const b = scale * sin;
+    const c = -scale * sin;
+    const d = scale * cos;
+    const e = nextCamera.x - (a * base.x + c * base.y);
+    const f = nextCamera.y - (b * base.x + d * base.y);
+
+    // 大きくパンしてキャンバス外が露出しすぎる前に再描画へ切り替える
+    const maxShift = Math.min(this.width, this.height) * 0.35;
+    const centerX = this.width * 0.5;
+    const centerY = this.height * 0.5;
+    const movedCenterX = a * centerX + c * centerY + e;
+    const movedCenterY = b * centerX + d * centerY + f;
+    if (Math.hypot(movedCenterX - centerX, movedCenterY - centerY) > maxShift) {
+      return false;
+    }
+
+    this.staticCanvas.style.willChange = 'transform';
+    this.staticCanvas.style.transform = `matrix(${a.toFixed(5)}, ${b.toFixed(5)}, ${c.toFixed(5)}, ${d.toFixed(5)}, ${e.toFixed(2)}, ${f.toFixed(2)})`;
+    return true;
+  }
+
+  /** インタラクティブ変換を解除して通常のベクター表示へ戻す */
+  public clearInteractiveTransform(): void {
+    if (this.staticCanvas.style.transform) {
+      this.staticCanvas.style.transform = '';
+      this.staticCanvas.style.willChange = '';
+    }
   }
 
   /** 確定層（背景・アセット・確定済みストローク）の再描画を予約する */
@@ -150,7 +203,9 @@ export class CanvasRenderer {
 
     if (this.staticDirty && this.pendingPage && this.pendingBackground && this.pendingCamera) {
       this.staticDirty = false;
+      this.clearInteractiveTransform();
       this.drawStaticLayer(this.pendingPage, this.pendingBackground, this.pendingCamera);
+      this.lastStaticCamera = { ...this.pendingCamera };
     }
 
     if (this.liveDirty && this.pendingBackground && this.pendingCamera) {

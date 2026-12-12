@@ -61,9 +61,9 @@ function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke):
 }
 
 /**
- * GoodNotes 風の万年筆（筆圧 × 筆記速度 × 入り抜きテーパー）描画。
- * - ゆっくり丁寧に書く止め・折れはしっかり太く、速く払う画はスッと細く締まるため、
- *   画数の多い日本語の漢字でも潰れにくくメリハリのある読みやすい字になる。
+ * GoodNotes 風の万年筆（筆圧 × 速度 × 繊細な入り抜き）描画。
+ * - 速度・筆圧を強くローパス平滑化し、日本語の細かい漢字でも太さが暴れず潰れない上品な強弱（0.65〜1.18倍）にする
+ * - 隣接セグメントの線幅差が小さい箇所を1パスへ結合し、描画コストを大幅に削減する
  */
 function drawFountainStroke(
   ctx: CanvasRenderingContext2D,
@@ -84,57 +84,63 @@ function drawFountainStroke(
 
   if (n === 1) {
     const p = points[0];
-    const pNorm = Math.min(1, Math.max(0.05, p.pressure));
-    const w = Math.max(0.5, stroke.width * (1 - pSens * 0.35 + pNorm * pSens * 0.7));
+    const pNorm = Math.min(1, Math.max(0.1, p.pressure));
+    const w = Math.max(0.5, stroke.width * (0.85 + pNorm * 0.25 * pSens));
     ctx.beginPath();
     ctx.arc(p.x, p.y, w * 0.5, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
 
-  // 各点のターゲット幅を「筆圧 × 速度 × 入り抜きテーパー」で計算し、滑らかにローパス平滑化
+  // 1. 各点のターゲット幅を算出（強いローパス平滑化でボコボコ感を完全に排除）
   const widths = new Float32Array(n);
-  let smoothedSpeed = 0.4;
-  let prevWidth = stroke.width;
+  let smoothedSpeed = 0.35;
+  let smoothedPressure = points[0].pressure;
+  let prevWidth = stroke.width * 0.92;
 
   for (let i = 0; i < n; i++) {
     const curr = points[i];
     if (i > 0) {
       const prev = points[i - 1];
       const dist = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-      const dt = Math.max(1, curr.timestamp - prev.timestamp);
-      const rawSpeed = dist / dt; // px / ms（通常筆記は 0.1〜1.5 程度）
-      smoothedSpeed = smoothedSpeed * 0.65 + rawSpeed * 0.35;
+      const dt = Math.max(4, curr.timestamp - prev.timestamp); // 120Hz/240Hz の微小 dt スパイクを抑止
+      const rawSpeed = Math.min(2.2, dist / dt);
+      smoothedSpeed = smoothedSpeed * 0.82 + rawSpeed * 0.18;
     }
+    smoothedPressure = smoothedPressure * 0.72 + curr.pressure * 0.28;
 
-    // 1. 筆圧係数（Apple Pencil の 0.15〜0.75 を自然に広げる）
-    const pClamped = Math.min(1, Math.max(0.05, curr.pressure));
-    const pFactor = 1 + (pClamped - 0.42) * (0.95 * pSens);
+    // 筆圧係数（落ち着いた上品な強弱）
+    const pClamped = Math.min(1, Math.max(0.08, smoothedPressure));
+    const pFactor = 1 + (pClamped - 0.45) * (0.48 * pSens);
 
-    // 2. 速度係数（遅い止めは太く、速い払いは細く）
-    const speedNorm = Math.min(1, smoothedSpeed / 1.4);
-    const vFactor = 1 + (0.28 - speedNorm * 0.66) * vSens;
+    // 速度係数（速く払う画だけスッと細くなり、漢字が潰れにくい）
+    const speedNorm = Math.min(1, smoothedSpeed / 1.5);
+    const vFactor = 1 + (0.1 - speedNorm * 0.36) * vSens;
 
-    // 3. 入り抜きテーパー（書き始め・書き終わりをスッと細く）
+    // 入り抜きテーパー（書き始めはしっかり芯を出し、書き終わりの払いを綺麗に抜く）
     let taperFactor = 1;
-    if (taper > 0.01 && n >= 4) {
-      const startProgress = Math.min(1, i / 2.2);
-      const endProgress = Math.min(1, (n - 1 - i) / 3.0);
-      const edge = Math.min(startProgress, endProgress);
-      const minEdgeFactor = 1 - 0.58 * taper;
-      taperFactor = minEdgeFactor + (1 - minEdgeFactor) * edge;
+    if (taper > 0.01 && n >= 5) {
+      const startProgress = Math.min(1, (i + 0.8) / 2.2);
+      const endProgress = Math.min(1, (n - 1 - i) / 3.2);
+      const startFactor = 1 - 0.22 * taper * (1 - startProgress);
+      const endFactor = 1 - 0.48 * taper * (1 - endProgress);
+      taperFactor = Math.min(startFactor, endFactor);
     }
 
-    const rawW = stroke.width * Math.max(0.32, Math.min(1.55, pFactor * vFactor)) * taperFactor;
-    const clampedW = Math.max(0.45, rawW);
-    const smoothW = i === 0 ? clampedW : prevWidth * 0.45 + clampedW * 0.55;
+    const combined = Math.max(0.58, Math.min(1.18, pFactor * vFactor)) * taperFactor;
+    const targetW = Math.max(0.5, stroke.width * combined);
+    const smoothW = i === 0 ? targetW : prevWidth * 0.65 + targetW * 0.35;
     widths[i] = smoothW;
     prevWidth = smoothW;
   }
 
-  // 二次ベジェ中点補間で滑らかな可変幅ストロークを描画
+  // 2. 幅差が小さい連続セグメントを1つのパスにまとめて高速描画
   let prevMidX = points[0].x;
   let prevMidY = points[0].y;
+  let batchWidth = (widths[0] + widths[1]) * 0.5;
+  ctx.lineWidth = batchWidth;
+  ctx.beginPath();
+  ctx.moveTo(prevMidX, prevMidY);
 
   for (let i = 1; i < n; i++) {
     const prev = points[i - 1];
@@ -143,15 +149,19 @@ function drawFountainStroke(
     const midY = i === n - 1 ? curr.y : (prev.y + curr.y) * 0.5;
     const segW = (widths[i - 1] + widths[i]) * 0.5;
 
-    ctx.lineWidth = segW;
-    ctx.beginPath();
-    ctx.moveTo(prevMidX, prevMidY);
+    if (Math.abs(segW - batchWidth) > 0.14) {
+      ctx.stroke();
+      batchWidth = segW;
+      ctx.lineWidth = batchWidth;
+      ctx.beginPath();
+      ctx.moveTo(prevMidX, prevMidY);
+    }
     ctx.quadraticCurveTo(prev.x, prev.y, midX, midY);
-    ctx.stroke();
 
     prevMidX = midX;
     prevMidY = midY;
   }
+  ctx.stroke();
 }
 
 /** Apple Pencil の通常筆記筆圧（0.2〜0.6）に合わせて自然な線幅を算出する（ミリペン向け） */
@@ -193,16 +203,30 @@ function drawPressureSensitive(
     return;
   }
 
+  let batchWidth = widthFromPressure(
+    stroke.width,
+    (points[0].pressure + points[1].pressure) * 0.5,
+    sensitivity,
+  );
+  ctx.lineWidth = batchWidth;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1];
     const curr = points[i];
     const avgP = (prev.pressure + curr.pressure) * 0.5;
-    ctx.lineWidth = widthFromPressure(stroke.width, avgP, sensitivity);
-    ctx.beginPath();
-    ctx.moveTo(prev.x, prev.y);
+    const segW = widthFromPressure(stroke.width, avgP, sensitivity);
+    if (Math.abs(segW - batchWidth) > 0.14) {
+      ctx.stroke();
+      batchWidth = segW;
+      ctx.lineWidth = batchWidth;
+      ctx.beginPath();
+      ctx.moveTo(prev.x, prev.y);
+    }
     ctx.lineTo(curr.x, curr.y);
-    ctx.stroke();
   }
+  ctx.stroke();
 }
 
 function renderWithProfile(
@@ -261,16 +285,16 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     id: 'fountain',
     label: '万年筆',
     baseStyle: 'fountain',
-    defaultWidth: 3.2,
+    defaultWidth: 2.6,
     defaultOpacity: 1,
     pressureSensitive: true,
     iconSvg: PEN_ICONS.fountain,
     render(ctx, stroke, theme) {
       renderWithProfile(ctx, stroke, theme, {
         baseStyle: 'fountain',
-        pressureSensitivity: 0.72,
-        velocitySensitivity: 0.62,
-        tipSharpness: 0.65,
+        pressureSensitivity: 0.65,
+        velocitySensitivity: 0.5,
+        tipSharpness: 0.55,
       });
     },
   },
