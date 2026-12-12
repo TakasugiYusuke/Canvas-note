@@ -345,15 +345,15 @@ export class CanvasView {
           class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
         ></div>
 
-        <!-- 常に左上固定：ホームへ戻る・タイトル・ページ操作ピル（Undo/Redoと完全分離） -->
+        <!-- 常に上端固定：フル幅スリムヘッダー（左: 一覧・タイトル・ページ / 右: 保存・用紙・ペン専用・ズーム） -->
         <nav
           data-nav-pill
           aria-label="ノートナビゲーション"
-          class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-sm flex items-center gap-1.5 px-2 h-11"
-          style="top: calc(12px + env(safe-area-inset-top, 0px)); left: calc(12px + env(safe-area-inset-left, 0px)); background-color: var(--cn-surface); border-color: var(--cn-border);"
+          class="no-touch-zoom absolute top-0 left-0 right-0 z-20 border-b backdrop-blur-md flex items-center justify-between gap-2 px-3"
+          style="padding-top: env(safe-area-inset-top, 0px); min-height: calc(44px + env(safe-area-inset-top, 0px)); background-color: var(--cn-surface); border-color: var(--cn-border);"
         ></nav>
 
-        <!-- 4辺可動フローティング描画ツールバー -->
+        <!-- 4辺可動フローティング描画ツールバー（描画・編集道具のみのスリムピル） -->
         <header
           data-toolbar
           class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-md"
@@ -1047,7 +1047,7 @@ export class CanvasView {
     }
   };
 
-  // ---- 左上固定ナビピル描画（常に同じ位置） ----
+  // ---- 上端固定スリムヘッダー（左: 一覧・タイトル・ページ / 右: 保存・用紙・ペン専用・ズーム） ----
 
   private renderNavPill(): void {
     const pageIdx = this.getActivePageIndex();
@@ -1056,113 +1056,178 @@ export class CanvasView {
     const hasNext = pageIdx < totalPages - 1;
 
     this.navPillEl.innerHTML = `
-      <button
-        type="button"
-        data-back-home
-        title="ノート一覧へ戻る"
-        aria-label="ノート一覧へ戻る"
-        class="cn-btn h-8 px-2 rounded-xl flex items-center gap-1.5 text-sm font-medium hover:opacity-80 shrink-0"
-        style="color: var(--cn-text);"
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-          <polyline points="9 22 9 12 15 12 15 22"></polyline>
-        </svg>
-        <span class="hidden sm:inline">一覧</span>
-      </button>
-
-      <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
-
-      <input
-        type="text"
-        data-title-input
-        value="${escapeHtml(this.notebook.title)}"
-        aria-label="ノートタイトル"
-        class="min-w-0 w-28 sm:w-40 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
-        style="color: var(--cn-text);"
-      />
-
-      <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
-
-      <!-- ページ切替・一覧・追加 -->
-      <div class="flex items-center gap-0.5 shrink-0">
-        ${
-          totalPages > 1
-            ? `
-              <button
-                type="button"
-                data-prev-page
-                ${hasPrev ? '' : 'disabled'}
-                title="前のページ"
-                aria-label="前のページ"
-                class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasPrev ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
-                style="color: var(--cn-text);"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-              </button>
-            `
-            : ''
-        }
-
+      <div class="flex items-center gap-1.5 min-w-0">
         <button
           type="button"
-          data-open-pages
-          title="ページ一覧を開く"
-          aria-label="ページ一覧"
-          class="cn-btn h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium tabular-nums"
-          style="color: var(--cn-text); background-color: var(--cn-hover);"
+          data-back-home
+          title="ノート一覧へ戻る"
+          aria-label="ノート一覧へ戻る"
+          class="cn-btn h-8 px-2 rounded-lg flex items-center gap-1.5 text-sm font-medium hover:opacity-80 shrink-0"
+          style="color: var(--cn-text);"
         >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
-            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
-            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
-            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+            <polyline points="9 22 9 12 15 12 15 22"></polyline>
           </svg>
-          <span>${pageIdx + 1}/${totalPages}</span>
+          <span class="hidden sm:inline">一覧</span>
         </button>
 
-        ${
-          totalPages > 1
-            ? `
-              <button
-                type="button"
-                data-next-page
-                ${hasNext ? '' : 'disabled'}
-                title="次のページ"
-                aria-label="次のページ"
-                class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasNext ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
-                style="color: var(--cn-text);"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              </button>
-            `
-            : ''
-        }
+        <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
 
-        <button
-          type="button"
-          data-add-page
-          title="新しいページを追加"
-          aria-label="新しいページを追加"
-          class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-80"
-          style="color: var(--cn-accent);"
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
-            <line x1="12" y1="5" x2="12" y2="19"></line>
-            <line x1="5" y1="12" x2="19" y2="12"></line>
-          </svg>
-        </button>
+        <input
+          type="text"
+          data-title-input
+          value="${escapeHtml(this.notebook.title)}"
+          aria-label="ノートタイトル"
+          class="min-w-0 w-28 sm:w-44 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
+          style="color: var(--cn-text);"
+        />
+
+        <div class="w-px h-4 shrink-0" style="background-color: var(--cn-border);"></div>
+
+        <!-- ページ切替・一覧・追加 -->
+        <div class="flex items-center gap-0.5 shrink-0">
+          ${
+            totalPages > 1
+              ? `
+                <button
+                  type="button"
+                  data-prev-page
+                  ${hasPrev ? '' : 'disabled'}
+                  title="前のページ"
+                  aria-label="前のページ"
+                  class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasPrev ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+                  style="color: var(--cn-text);"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                </button>
+              `
+              : ''
+          }
+
+          <button
+            type="button"
+            data-open-pages
+            title="ページ一覧を開く"
+            aria-label="ページ一覧"
+            class="cn-btn h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium tabular-nums"
+            style="color: var(--cn-text); background-color: var(--cn-hover);"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+            </svg>
+            <span>${pageIdx + 1}/${totalPages}</span>
+          </button>
+
+          ${
+            totalPages > 1
+              ? `
+                <button
+                  type="button"
+                  data-next-page
+                  ${hasNext ? '' : 'disabled'}
+                  title="次のページ"
+                  aria-label="次のページ"
+                  class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center ${hasNext ? 'hover:opacity-80' : 'opacity-30 cursor-not-allowed'}"
+                  style="color: var(--cn-text);"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                </button>
+              `
+              : ''
+          }
+
+          <button
+            type="button"
+            data-add-page
+            title="新しいページを追加"
+            aria-label="新しいページを追加"
+            class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-80"
+            style="color: var(--cn-accent);"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <span
-        data-save-label
-        class="hidden md:inline-block shrink-0 text-xs tabular-nums pl-1"
-        style="color: var(--cn-text-muted);"
-      ></span>
+      <!-- 右側: 保存状態・用紙設定・スタイラス専用・回転/ズーム -->
+      <div class="flex items-center gap-1.5 shrink-0">
+        <span
+          data-save-label
+          class="hidden lg:inline-block shrink-0 text-xs tabular-nums pr-1"
+          style="color: var(--cn-text-muted);"
+        ></span>
+
+        <button
+          type="button"
+          data-toggle-popover="bg"
+          title="用紙・表紙・ジェスチャー設定"
+          aria-label="用紙・表紙・設定"
+          class="cn-btn h-8 px-2 rounded-lg flex items-center gap-1 text-xs font-medium"
+          style="${
+            this.activePopover === 'bg'
+              ? 'background-color: var(--cn-hover); color: var(--cn-text);'
+              : 'color: var(--cn-text);'
+          }"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="3" y1="9" x2="21" y2="9"></line>
+            <line x1="3" y1="15" x2="21" y2="15"></line>
+            <line x1="9" y1="3" x2="9" y2="21"></line>
+            <line x1="15" y1="3" x2="15" y2="21"></line>
+          </svg>
+          <span class="hidden md:inline">用紙</span>
+        </button>
+
+        <button
+          type="button"
+          data-toggle-stylus
+          aria-pressed="${this.stylusOnly}"
+          title="スタイラス専用モード切替（ON: 指はパン＆ピンチ、Apple Pencilで描画）"
+          class="cn-btn h-8 px-2 rounded-lg flex items-center gap-1 text-xs font-medium border"
+          style="${
+            this.stylusOnly
+              ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+              : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+          }"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
+          </svg>
+          <span class="hidden sm:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>
+        </button>
+
+        <button
+          type="button"
+          data-reset-rotation
+          title="クリックで回転を0°へリセット (R)"
+          class="hidden cn-btn h-8 px-2 text-xs rounded-lg font-medium tabular-nums border flex items-center justify-center"
+          style="color: var(--cn-accent); border-color: var(--cn-border);"
+        >0°</button>
+
+        <button
+          type="button"
+          data-reset-zoom
+          title="クリックで100%・0°へリセット (0)"
+          class="cn-btn h-8 px-2 text-xs rounded-lg font-medium tabular-nums flex items-center justify-center"
+          style="color: var(--cn-text-muted);"
+          data-zoom-label
+        >100%</button>
+      </div>
     `;
 
     this.saveLabelEl = this.navPillEl.querySelector<HTMLElement>('[data-save-label]');
+    this.zoomLabelEl = this.navPillEl.querySelector<HTMLElement>('[data-zoom-label]');
+    this.rotationBtnEl = this.navPillEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
     this.updateSaveLabel();
+    this.updateZoomLabel();
 
     this.navPillEl.querySelector('[data-back-home]')?.addEventListener('click', () =>
       this.callbacks.onBackHome(),
@@ -1200,6 +1265,26 @@ export class CanvasView {
     this.navPillEl.querySelector('[data-add-page]')?.addEventListener('click', () =>
       this.addPageAfterCurrent(),
     );
+
+    this.navPillEl.querySelector('[data-toggle-popover="bg"]')?.addEventListener('click', () => {
+      this.activePopover = this.activePopover === 'bg' ? 'none' : 'bg';
+      this.renderNavPill();
+      this.renderToolbar();
+      this.renderPopover();
+    });
+
+    this.navPillEl.querySelector('[data-toggle-stylus]')?.addEventListener('click', () => {
+      this.stylusOnly = !this.stylusOnly;
+      this.input?.setStylusOnly(this.stylusOnly);
+      this.renderNavPill();
+    });
+
+    this.navPillEl.querySelector('[data-reset-rotation]')?.addEventListener('click', () =>
+      this.handleResetRotation(),
+    );
+    this.navPillEl.querySelector('[data-reset-zoom]')?.addEventListener('click', () =>
+      this.handleResetView(),
+    );
   }
 
   // ---- 4辺可動描画ツールバー ----
@@ -1215,8 +1300,8 @@ export class CanvasView {
 
     const pad = '12px';
     if (this.dockEdge === 'top') {
-      // 左上固定ナビピルと絶対に重ならないよう、その直下の中央にドック
-      el.style.top = `calc(64px + env(safe-area-inset-top, 0px))`;
+      // 上端固定ヘッダー（44px）のすぐ下・中央にスッキリ配置
+      el.style.top = `calc(54px + env(safe-area-inset-top, 0px))`;
       el.style.left = '50%';
       el.style.transform = 'translateX(-50%)';
       el.style.maxWidth = 'calc(100vw - 24px)';
@@ -1227,11 +1312,11 @@ export class CanvasView {
       el.style.maxWidth = 'calc(100vw - 24px)';
     } else if (this.dockEdge === 'left') {
       el.style.left = `calc(${pad} + env(safe-area-inset-left, 0px))`;
-      el.style.top = '54%';
+      el.style.top = 'calc(50% + 22px)';
       el.style.transform = 'translateY(-50%)';
     } else {
       el.style.right = `calc(${pad} + env(safe-area-inset-right, 0px))`;
-      el.style.top = '50%';
+      el.style.top = 'calc(50% + 22px)';
       el.style.transform = 'translateY(-50%)';
     }
   }
@@ -1244,8 +1329,15 @@ export class CanvasView {
     el.style.right = '';
     el.style.transform = '';
 
+    // 用紙・表紙設定は常に右上ヘッダー直下に出す
+    if (this.activePopover === 'bg') {
+      el.style.top = 'calc(54px + env(safe-area-inset-top, 0px))';
+      el.style.right = '12px';
+      return;
+    }
+
     if (this.dockEdge === 'top') {
-      el.style.top = 'calc(124px + env(safe-area-inset-top, 0px))';
+      el.style.top = 'calc(112px + env(safe-area-inset-top, 0px))';
       el.style.left = '50%';
       el.style.transform = 'translateX(-50%)';
     } else if (this.dockEdge === 'bottom') {
@@ -1253,12 +1345,12 @@ export class CanvasView {
       el.style.left = '50%';
       el.style.transform = 'translateX(-50%)';
     } else if (this.dockEdge === 'left') {
-      el.style.left = 'calc(78px + env(safe-area-inset-left, 0px))';
-      el.style.top = '54%';
+      el.style.left = 'calc(74px + env(safe-area-inset-left, 0px))';
+      el.style.top = 'calc(50% + 22px)';
       el.style.transform = 'translateY(-50%)';
     } else {
-      el.style.right = 'calc(78px + env(safe-area-inset-right, 0px))';
-      el.style.top = '50%';
+      el.style.right = 'calc(74px + env(safe-area-inset-right, 0px))';
+      el.style.top = 'calc(50% + 22px)';
       el.style.transform = 'translateY(-50%)';
     }
   }
@@ -1448,73 +1540,9 @@ export class CanvasView {
             ${vertical ? '' : '<span class="hidden lg:inline">進む</span>'}
           </button>
         </div>
-
-        ${divider}
-
-        <!-- 用紙・表紙設定 + スタイラス専用 + 回転/ズーム -->
-        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1 shrink-0'}">
-          <button
-            type="button"
-            data-toggle-popover="bg"
-            title="用紙・表紙・ジェスチャー設定"
-            aria-label="用紙・表紙・設定"
-            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-            style="${
-              this.activePopover === 'bg'
-                ? 'background-color: var(--cn-hover); color: var(--cn-text);'
-                : 'color: var(--cn-text);'
-            }"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-              <line x1="3" y1="9" x2="21" y2="9"></line>
-              <line x1="3" y1="15" x2="21" y2="15"></line>
-              <line x1="9" y1="3" x2="9" y2="21"></line>
-              <line x1="15" y1="3" x2="15" y2="21"></line>
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            data-toggle-stylus
-            aria-pressed="${this.stylusOnly}"
-            title="スタイラス専用モード切替（ON: 指はパン＆ピンチ、Apple Pencilで描画）"
-            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2 gap-1'} rounded-xl flex items-center text-xs font-medium border"
-            style="${
-              this.stylusOnly
-                ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
-                : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
-            }"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
-            </svg>
-            ${vertical ? '' : `<span class="hidden xl:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
-          </button>
-
-          <button
-            type="button"
-            data-reset-rotation
-            title="クリックで回転を0°へリセット (R)"
-            class="hidden cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-8 px-2 text-xs'} rounded-lg font-medium tabular-nums border flex items-center justify-center"
-            style="color: var(--cn-accent); border-color: var(--cn-border);"
-          >0°</button>
-
-          <button
-            type="button"
-            data-reset-zoom
-            title="クリックで100%・0°へリセット (0)"
-            class="cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-8 px-1.5 text-xs'} rounded-lg font-medium tabular-nums flex items-center justify-center"
-            style="color: var(--cn-text-muted);"
-            data-zoom-label
-          >100%</button>
-        </div>
       </div>
     `;
 
-    this.zoomLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-zoom-label]');
-    this.rotationBtnEl = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
-    this.updateZoomLabel();
     this.bindToolbarEvents();
   }
 
