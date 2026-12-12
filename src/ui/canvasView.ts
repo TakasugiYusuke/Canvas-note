@@ -14,7 +14,7 @@ import {
   type PdfExportMode,
   type PdfPageScope,
 } from '../io/pdfExporter';
-import { getPenDefinition, PEN_LIST } from '../pens/registry';
+import { addCustomPen, getAllPens, getPenDefinition, removeCustomPen } from '../pens/registry';
 import { clampStrength, StrokeStabilizer } from '../pens/stabilizer';
 import { PixelEraserSession } from '../tools/eraser';
 import { HistoryManager } from '../tools/history';
@@ -45,6 +45,7 @@ import {
   type Page,
   type PageOrientation,
   type PageSizePreset,
+  type PenId,
   type Stroke,
 } from '../types/note';
 import { COVER_COLORS, COVER_PATTERNS } from './coverDesign';
@@ -65,6 +66,7 @@ const STORAGE_DOCK_KEY = 'canvasnote:toolbarDock';
 const STORAGE_STABILIZER_KEY = 'canvasnote:stabilizerStrength';
 const STORAGE_ERASER_RADIUS_KEY = 'canvasnote:eraserRadius';
 const STORAGE_MULTITAP_KEY = 'canvasnote:multiFingerTapUndo';
+const STORAGE_STRICT_PALM_KEY = 'canvasnote:strictPalmRejection';
 
 const PEN_COLORS = [
   { id: 'black', label: '黒', value: '#111827' },
@@ -161,6 +163,14 @@ function loadSavedMultiTap(): boolean {
   return true;
 }
 
+function loadSavedStrictPalm(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_STRICT_PALM_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * キャンバス画面UIシェル
  * - 左上固定ナビピル（ホームへ戻る・タイトル・ページ切替/追加・ページ一覧）
@@ -176,11 +186,18 @@ export class CanvasView {
   private activeStroke: Stroke | null = null;
 
   private toolMode: ToolMode = 'pen';
-  private penId: BuiltinPenId = 'millipen';
+  private penId: PenId = 'fountain';
   private penColor: string = PEN_COLORS[0].value;
-  private penWidth = 3;
+  private penWidth = 3.2;
   private penOpacity = 1;
   private eraserRadius: number = loadSavedEraserRadius();
+  private isAddingCustomPen = false;
+  private customPenDraftName = '';
+  private customPenDraftStyle: BuiltinPenId = 'fountain';
+  private customPenDraftWidth = 3.0;
+  private customPenDraftPressure = 70;
+  private customPenDraftVelocity = 60;
+  private customPenDraftSharpness = 65;
 
   private readonly stabilizer: StrokeStabilizer;
   private readonly history = new HistoryManager();
@@ -197,8 +214,10 @@ export class CanvasView {
 
   private stylusOnly = true;
   private multiFingerTapUndo = loadSavedMultiTap();
+  private strictPalmRejection = loadSavedStrictPalm();
   private dockEdge: DockEdge = loadSavedDock();
   private activePopover: PopoverKind = 'none';
+  private dismissedPopoverOnPointerDown = false;
   private pagesModal!: PagesModal;
   private pdfModalOpen = false;
   private pdfExportMode: PdfExportMode = 'print-white';
@@ -465,6 +484,16 @@ export class CanvasView {
         onStrokeMove: (points) => this.handleToolPointerMove(points),
         onStrokeEnd: () => this.handleToolPointerEnd(),
         onStrokeCancel: () => this.handleToolPointerCancel(),
+        onBeforeCanvasPointerDown: () => {
+          if (this.activePopover !== 'none') {
+            this.activePopover = 'none';
+            this.isAddingCustomPen = false;
+            this.renderToolbar();
+            this.renderPopover();
+            return true;
+          }
+          return false;
+        },
         onTwoFingerTap: () => this.handleUndo(),
         onThreeFingerTap: () => this.handleRedo(),
       },
@@ -472,6 +501,7 @@ export class CanvasView {
         stylusOnly: this.stylusOnly,
         panMode: this.toolMode === 'hand',
         multiFingerTapUndo: this.multiFingerTapUndo,
+        strictPalmRejection: this.strictPalmRejection,
       },
     );
   }
@@ -746,19 +776,25 @@ export class CanvasView {
   // ---- ツール別のポインタ処理ディスパッチ ----
 
   private handleToolPointerStart(point: { x: number; y: number; pressure: number; timestamp: number }): void {
+    // メニュー（ポップオーバー）表示中にキャンバスをタップ/ペンタッチした場合は、書かずにメニューを閉じるだけ
     if (this.activePopover !== 'none') {
       this.activePopover = 'none';
+      this.dismissedPopoverOnPointerDown = true;
       this.renderToolbar();
       this.renderPopover();
+      return;
     }
+    this.dismissedPopoverOnPointerDown = false;
 
     if (this.toolMode === 'pen') {
       this.clearSelection();
       const now = Date.now();
       const initialPoints = this.stabilizer.begin(point);
+      const penDef = getPenDefinition(this.penId);
       this.activeStroke = {
         id: generateId('stroke'),
         penId: this.penId,
+        penProfile: penDef.profile ? { ...penDef.profile } : undefined,
         color: this.penColor,
         width: this.penWidth,
         opacity: this.penOpacity,
@@ -792,6 +828,7 @@ export class CanvasView {
   }
 
   private handleToolPointerMove(points: { x: number; y: number; pressure: number; timestamp: number }[]): void {
+    if (this.dismissedPopoverOnPointerDown) return;
     if (points.length === 0) return;
 
     if (this.toolMode === 'pen') {
@@ -828,6 +865,10 @@ export class CanvasView {
   }
 
   private handleToolPointerEnd(): void {
+    if (this.dismissedPopoverOnPointerDown) {
+      this.dismissedPopoverOnPointerDown = false;
+      return;
+    }
     if (this.toolMode === 'pen') {
       if (!this.activeStroke) return;
       const finalPoints = this.stabilizer.finish();
@@ -870,6 +911,10 @@ export class CanvasView {
   }
 
   private handleToolPointerCancel(): void {
+    if (this.dismissedPopoverOnPointerDown) {
+      this.dismissedPopoverOnPointerDown = false;
+      return;
+    }
     if (this.toolMode === 'pen') {
       this.stabilizer.reset();
       this.activeStroke = null;
@@ -1627,13 +1672,13 @@ export class CanvasView {
             data-tool-mode="pen"
             title="ペン（再タップでペン種・太さを変更 / P）"
             aria-label="ペン（${activePen.label}）"
-            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2 gap-1'} rounded-xl flex items-center text-xs font-medium"
+            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2 sm:w-[92px] justify-center gap-1'} rounded-xl flex items-center text-xs font-medium"
             style="${toolBtnStyle(this.toolMode === 'pen')}"
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="shrink-0">
               ${activePen.iconSvg}
             </svg>
-            ${vertical ? '' : `<span class="hidden sm:inline">${activePen.label}</span>`}
+            ${vertical ? '' : `<span class="hidden sm:inline truncate">${escapeHtml(activePen.label)}</span>`}
           </button>
 
           <button
@@ -1681,14 +1726,14 @@ export class CanvasView {
           </button>
         </div>
 
-        <!-- 手ブレ補正（5段階プリセット専用ボタン） -->
+        <!-- 手ブレ補正（5段階プリセット専用ボタン・固定幅で文字数変化によるツールバー伸縮を防止） -->
         <button
           type="button"
           data-toggle-popover="stabilizer"
           title="手ブレ補正（5段階から選択）"
           aria-label="手ブレ補正: ${stabLabel}"
           class="cn-btn ${
-            vertical ? 'w-11 py-1 flex-col gap-0.5' : 'h-9 px-2.5 flex-row gap-1.5'
+            vertical ? 'w-11 py-1 flex-col gap-0.5' : 'h-9 w-[92px] flex-row gap-1'
           } rounded-xl border flex items-center justify-center text-xs font-medium shrink-0"
           style="${
             this.activePopover === 'stabilizer'
@@ -1696,10 +1741,10 @@ export class CanvasView {
               : 'border-color: var(--cn-border); color: var(--cn-text);'
           }"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="shrink-0">
             <path d="M3 17c3.5-6 6.5-6 9 0s5.5 6 9-10"></path>
           </svg>
-          <span>${vertical ? stabLabel : `補正:${stabLabel}`}</span>
+          <span class="tabular-nums">${vertical ? stabLabel : `補正:${stabLabel}`}</span>
         </button>
 
         ${divider}
@@ -1827,34 +1872,78 @@ export class CanvasView {
     this.applyPopoverPosition();
     el.classList.remove('hidden');
 
-    // 1. ペン設定ポップオーバー（ペンボタン再タップで開く：3種＋太さ＋自由カラー）
+    // 1. ペン設定ポップオーバー（ビルトイン4種＋ユーザー追加マイペン＋カスタムペン作成）
     if (this.activePopover === 'pen') {
+      const allPens = getAllPens();
+      const builtinPens = allPens.filter((p) => !p.isCustom);
+      const customPens = allPens.filter((p) => p.isCustom);
+
       el.innerHTML = `
         <div class="flex items-center justify-between">
           <span class="text-sm font-semibold">ペンの種類・太さ</span>
           <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
         </div>
 
-        <div class="grid grid-cols-3 gap-1.5">
-          ${PEN_LIST.map((p) => {
-            const active = this.penId === p.id;
-            return `
-              <button
-                type="button"
-                data-select-pen="${p.id}"
-                class="cn-btn flex flex-col items-center gap-1.5 py-2.5 px-2 rounded-xl border text-xs font-medium"
-                style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
-                  active ? 'var(--cn-active-bg)' : 'transparent'
-                }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  ${p.iconSvg}
-                </svg>
-                <span>${p.label}</span>
-              </button>
-            `;
-          }).join('')}
+        <div class="grid grid-cols-4 gap-1.5">
+          ${builtinPens
+            .map((p) => {
+              const active = this.penId === p.id;
+              return `
+                <button
+                  type="button"
+                  data-select-pen="${p.id}"
+                  class="cn-btn flex flex-col items-center gap-1 py-2 px-1 rounded-xl border text-[11px] font-medium"
+                  style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    active ? 'var(--cn-active-bg)' : 'transparent'
+                  }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    ${p.iconSvg}
+                  </svg>
+                  <span class="truncate max-w-full">${escapeHtml(p.label)}</span>
+                </button>
+              `;
+            })
+            .join('')}
         </div>
+
+        ${
+          customPens.length > 0
+            ? `
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-medium" style="color: var(--cn-text-muted);">マイペン</div>
+                <div class="space-y-1 max-h-28 overflow-y-auto">
+                  ${customPens
+                    .map((p) => {
+                      const active = this.penId === p.id;
+                      return `
+                        <div class="flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-select-pen="${p.id}"
+                            class="cn-btn flex-1 flex items-center gap-2 py-1.5 px-2.5 rounded-lg border text-xs font-medium text-left min-w-0"
+                            style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                              active ? 'var(--cn-active-bg)' : 'transparent'
+                            }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">${p.iconSvg}</svg>
+                            <span class="truncate">${escapeHtml(p.label)}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-delete-custom-pen="${p.id}"
+                            title="このマイペンを削除"
+                            class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center text-xs text-red-500 hover:bg-red-500/10 shrink-0"
+                          >✕</button>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+              </div>
+            `
+            : ''
+        }
 
         <div class="space-y-2">
           <div class="flex items-center justify-between text-sm">
@@ -1883,6 +1972,98 @@ export class CanvasView {
             aria-label="インク色を自由に選択"
             class="w-9 h-7 rounded-md cursor-pointer border-0 bg-transparent"
           />
+        </div>
+
+        <!-- 自分のペンを追加（カスタムペン作成ビルダー） -->
+        <div class="pt-2 border-t space-y-2.5" style="border-color: var(--cn-border);">
+          <button
+            type="button"
+            data-toggle-add-pen
+            class="cn-btn w-full py-1.5 px-2.5 rounded-lg border text-xs font-medium flex items-center justify-between"
+            style="border-color: var(--cn-border); color: var(--cn-accent);"
+          >
+            <span>+ 自分のペンを追加</span>
+            <span>${this.isAddingCustomPen ? '▲' : '▼'}</span>
+          </button>
+
+          ${
+            this.isAddingCustomPen
+              ? `
+                <form data-add-custom-pen-form class="space-y-2.5 text-xs">
+                  <input
+                    type="text"
+                    data-cp-name
+                    value="${escapeHtml(this.customPenDraftName)}"
+                    placeholder="ペン名（例: 漢字くっきり万年筆）"
+                    class="w-full h-8 px-2.5 rounded-lg border bg-transparent text-xs focus:outline-none"
+                    style="border-color: var(--cn-border); color: var(--cn-text);"
+                  />
+
+                  <div class="grid grid-cols-4 gap-1">
+                    ${(
+                      [
+                        ['fountain', '万年筆'],
+                        ['millipen', 'ミリ'],
+                        ['highlighter', '蛍光'],
+                        ['dashed', '破線'],
+                      ] as const
+                    )
+                      .map(([styleId, label]) => {
+                        const active = this.customPenDraftStyle === styleId;
+                        return `
+                          <button
+                            type="button"
+                            data-cp-style="${styleId}"
+                            class="cn-btn py-1 rounded-md border text-[11px] font-medium"
+                            style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                              active ? 'var(--cn-active-bg)' : 'transparent'
+                            }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                          >${label}</button>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+
+                  <div class="space-y-1">
+                    <div class="flex justify-between"><span>基準の太さ</span><span data-cp-width-val class="tabular-nums">${this.customPenDraftWidth.toFixed(1)}px</span></div>
+                    <input type="range" min="1" max="16" step="0.5" value="${this.customPenDraftWidth}" data-cp-width class="w-full h-1.5" style="touch-action: pan-x; accent-color: var(--cn-accent);" />
+                  </div>
+
+                  ${
+                    this.customPenDraftStyle === 'fountain' || this.customPenDraftStyle === 'millipen'
+                      ? `
+                        <div class="space-y-1">
+                          <div class="flex justify-between"><span>筆圧の強弱</span><span data-cp-pressure-val class="tabular-nums">${this.customPenDraftPressure}%</span></div>
+                          <input type="range" min="0" max="100" step="5" value="${this.customPenDraftPressure}" data-cp-pressure class="w-full h-1.5" style="touch-action: pan-x; accent-color: var(--cn-accent);" />
+                        </div>
+                      `
+                      : ''
+                  }
+
+                  ${
+                    this.customPenDraftStyle === 'fountain'
+                      ? `
+                        <div class="space-y-1">
+                          <div class="flex justify-between"><span>速書きの細り（漢字向け）</span><span data-cp-velocity-val class="tabular-nums">${this.customPenDraftVelocity}%</span></div>
+                          <input type="range" min="0" max="100" step="5" value="${this.customPenDraftVelocity}" data-cp-velocity class="w-full h-1.5" style="touch-action: pan-x; accent-color: var(--cn-accent);" />
+                        </div>
+                        <div class="space-y-1">
+                          <div class="flex justify-between"><span>入り抜きの鋭さ</span><span data-cp-sharpness-val class="tabular-nums">${this.customPenDraftSharpness}%</span></div>
+                          <input type="range" min="0" max="100" step="5" value="${this.customPenDraftSharpness}" data-cp-sharpness class="w-full h-1.5" style="touch-action: pan-x; accent-color: var(--cn-accent);" />
+                        </div>
+                      `
+                      : ''
+                  }
+
+                  <button
+                    type="submit"
+                    class="cn-btn w-full h-8 rounded-lg text-xs font-medium"
+                    style="background-color: var(--cn-active-bg); color: var(--cn-active-text);"
+                  >マイペンを作成して使う</button>
+                </form>
+              `
+              : ''
+          }
         </div>
       `;
       this.bindPenPopoverEvents();
@@ -2154,6 +2335,25 @@ export class CanvasView {
 
       <div class="pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--cn-border);">
         <div class="text-xs">
+          <div class="font-medium">パームガード強化</div>
+          <div style="color: var(--cn-text-muted);">1本指パンを無効化（2本指で移動・ズーム）</div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked="${this.strictPalmRejection}"
+          data-toggle-strict-palm
+          class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border shrink-0"
+          style="${
+            this.strictPalmRejection
+              ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+              : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+          }"
+        >${this.strictPalmRejection ? 'ON' : 'OFF'}</button>
+      </div>
+
+      <div class="pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--cn-border);">
+        <div class="text-xs">
           <div class="font-medium">2本指/3本指タップで戻す・進む</div>
           <div style="color: var(--cn-text-muted);">2本指＝戻す / 3本指＝進む</div>
         </div>
@@ -2162,7 +2362,7 @@ export class CanvasView {
           role="switch"
           aria-checked="${this.multiFingerTapUndo}"
           data-toggle-multitap
-          class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border"
+          class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border shrink-0"
           style="${
             this.multiFingerTapUndo
               ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
@@ -2248,18 +2448,36 @@ export class CanvasView {
   private bindPenPopoverEvents(): void {
     this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
       this.activePopover = 'none';
+      this.isAddingCustomPen = false;
       this.renderToolbar();
       this.renderPopover();
     });
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-select-pen]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextId = btn.dataset.selectPen as BuiltinPenId;
+        const nextId = btn.dataset.selectPen;
+        if (!nextId) return;
         const def = getPenDefinition(nextId);
         this.penId = def.id;
         this.penWidth = def.defaultWidth;
         this.penOpacity = def.defaultOpacity;
         this.setToolMode('pen');
+        this.renderPopover();
+      });
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-delete-custom-pen]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.deleteCustomPen;
+        if (!id) return;
+        removeCustomPen(id);
+        if (this.penId === id) {
+          const fallback = getPenDefinition('fountain');
+          this.penId = fallback.id;
+          this.penWidth = fallback.defaultWidth;
+          this.penOpacity = fallback.defaultOpacity;
+        }
+        this.renderToolbar();
         this.renderPopover();
       });
     });
@@ -2275,6 +2493,72 @@ export class CanvasView {
     colorInput?.addEventListener('input', () => {
       this.penColor = colorInput.value;
       this.setToolMode('pen');
+    });
+
+    this.popoverEl.querySelector('[data-toggle-add-pen]')?.addEventListener('click', () => {
+      this.isAddingCustomPen = !this.isAddingCustomPen;
+      this.renderPopover();
+    });
+
+    const cpName = this.popoverEl.querySelector<HTMLInputElement>('[data-cp-name]');
+    cpName?.addEventListener('input', () => {
+      this.customPenDraftName = cpName.value;
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-cp-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.customPenDraftStyle = btn.dataset.cpStyle as BuiltinPenId;
+        this.renderPopover();
+      });
+    });
+
+    const cpWidth = this.popoverEl.querySelector<HTMLInputElement>('[data-cp-width]');
+    const cpWidthVal = this.popoverEl.querySelector<HTMLElement>('[data-cp-width-val]');
+    cpWidth?.addEventListener('input', () => {
+      this.customPenDraftWidth = Number(cpWidth.value);
+      if (cpWidthVal) cpWidthVal.textContent = `${this.customPenDraftWidth.toFixed(1)}px`;
+    });
+
+    const cpPressure = this.popoverEl.querySelector<HTMLInputElement>('[data-cp-pressure]');
+    const cpPressureVal = this.popoverEl.querySelector<HTMLElement>('[data-cp-pressure-val]');
+    cpPressure?.addEventListener('input', () => {
+      this.customPenDraftPressure = Number(cpPressure.value);
+      if (cpPressureVal) cpPressureVal.textContent = `${this.customPenDraftPressure}%`;
+    });
+
+    const cpVelocity = this.popoverEl.querySelector<HTMLInputElement>('[data-cp-velocity]');
+    const cpVelocityVal = this.popoverEl.querySelector<HTMLElement>('[data-cp-velocity-val]');
+    cpVelocity?.addEventListener('input', () => {
+      this.customPenDraftVelocity = Number(cpVelocity.value);
+      if (cpVelocityVal) cpVelocityVal.textContent = `${this.customPenDraftVelocity}%`;
+    });
+
+    const cpSharp = this.popoverEl.querySelector<HTMLInputElement>('[data-cp-sharpness]');
+    const cpSharpVal = this.popoverEl.querySelector<HTMLElement>('[data-cp-sharpness-val]');
+    cpSharp?.addEventListener('input', () => {
+      this.customPenDraftSharpness = Number(cpSharp.value);
+      if (cpSharpVal) cpSharpVal.textContent = `${this.customPenDraftSharpness}%`;
+    });
+
+    const cpForm = this.popoverEl.querySelector<HTMLFormElement>('[data-add-custom-pen-form]');
+    cpForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const created = addCustomPen({
+        label: this.customPenDraftName.trim() || 'マイ万年筆',
+        baseStyle: this.customPenDraftStyle,
+        defaultWidth: this.customPenDraftWidth,
+        defaultOpacity: this.customPenDraftStyle === 'highlighter' ? 0.34 : 1,
+        pressureSensitivity: this.customPenDraftPressure / 100,
+        velocitySensitivity: this.customPenDraftVelocity / 100,
+        tipSharpness: this.customPenDraftSharpness / 100,
+      });
+      this.penId = created.id;
+      this.penWidth = created.defaultWidth;
+      this.penOpacity = created.defaultOpacity;
+      this.isAddingCustomPen = false;
+      this.customPenDraftName = '';
+      this.setToolMode('pen');
+      this.renderPopover();
     });
   }
 
@@ -2497,6 +2781,17 @@ export class CanvasView {
         this.renderPopover();
         this.callbacks.onNotebookChange(this.notebook);
       });
+    });
+
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-toggle-strict-palm]')?.addEventListener('click', () => {
+      this.strictPalmRejection = !this.strictPalmRejection;
+      this.input?.setStrictPalmRejection(this.strictPalmRejection);
+      try {
+        localStorage.setItem(STORAGE_STRICT_PALM_KEY, String(this.strictPalmRejection));
+      } catch {
+        // ignore
+      }
+      this.renderPopover();
     });
 
     this.popoverEl.querySelector<HTMLButtonElement>('[data-toggle-multitap]')?.addEventListener('click', () => {

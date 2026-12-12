@@ -17,9 +17,24 @@ export type BackgroundTheme = 'white' | 'cream' | 'dark';
 /** 背景パターン */
 export type BackgroundPattern = 'blank' | 'grid' | 'dot' | 'ruled';
 
-/** ペン種ID（PEN_REGISTRY での拡張を許容しつつ初期3種を補完） */
-export type BuiltinPenId = 'millipen' | 'highlighter' | 'dashed';
+/** ペン種ID（PEN_REGISTRY での拡張を許容しつつ初期4種を補完） */
+export type BuiltinPenId = 'fountain' | 'millipen' | 'highlighter' | 'dashed';
 export type PenId = BuiltinPenId | (string & {});
+
+/** ユーザーが作成・保存できるカスタムペンプロファイル */
+export interface CustomPenProfile {
+  id: string;
+  label: string;
+  baseStyle: BuiltinPenId;
+  defaultWidth: number;
+  defaultOpacity: number;
+  /** 筆圧による強弱 (0.0 〜 1.0) */
+  pressureSensitivity: number;
+  /** 筆記速度による細り (0.0 〜 1.0) */
+  velocitySensitivity: number;
+  /** 入り抜きの鋭さ・テーパー (0.0 〜 1.0) */
+  tipSharpness: number;
+}
 
 /** ノート表紙の柄パターン */
 export type CoverPattern = 'solid' | 'grid' | 'band' | 'minimal';
@@ -112,6 +127,8 @@ export interface StrokePoint {
 export interface Stroke {
   id: string;
   penId: PenId;
+  /** カスタムペン描画時のプロファイルスナップショット（他端末同期時の再現用） */
+  penProfile?: CustomPenProfile;
   /** CSSカラー文字列（例: '#111827'） */
   color: string;
   /** 基準線幅（ワールド座標 px） */

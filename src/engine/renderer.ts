@@ -474,6 +474,6 @@ export function drawStroke(
   theme: BackgroundTheme,
 ): void {
   if (stroke.points.length === 0) return;
-  const def = getPenDefinition(stroke.penId);
+  const def = getPenDefinition(stroke.penId, stroke.penProfile);
   def.render(ctx, stroke, theme);
 }

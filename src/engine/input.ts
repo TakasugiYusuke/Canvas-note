@@ -16,6 +16,8 @@ export interface CanvasInputCallbacks {
   onStrokeMove: (points: StrokePoint[]) => void;
   onStrokeEnd: () => void;
   onStrokeCancel: () => void;
+  /** ポップオーバー等が開いているとき true を返して閉じ、キャンバス操作を抑止する */
+  onBeforeCanvasPointerDown?: () => boolean;
   /** 2本指タップUndo（設定ON時のみ発火） */
   onTwoFingerTap?: () => void;
   /** 3本指タップRedo（設定ON時のみ発火） */
@@ -29,6 +31,8 @@ export interface CanvasInputOptions {
   panMode?: boolean;
   /** 2本指/3本指タップのUndo/Redo（初期ON・設定からOFF切替可） */
   multiFingerTapUndo?: boolean;
+  /** パームガード強化（ON時は1本指タッチを完全に無視し、2本指のみでパン・ズーム） */
+  strictPalmRejection?: boolean;
 }
 
 interface TrackedPointer {
@@ -39,11 +43,14 @@ interface TrackedPointer {
 }
 
 /**
- * 描画誤爆を防ぐための極端に大きな手のひら接触サイズ閾値（px）。
- * iPad の通常指タッチ（40〜60px程度になり得る）を誤って弾かないよう大きめに設定し、
- * かつ「描画開始時のみ」判定する（パン・ピンチは絶対に弾かない）。
+ * iPadOS Safari で手のひら（Palm）と判定する接触サイズ閾値（px）。
+ * 通常の指先タッチより大きく接触する手のひら・小指側面を弾く。
  */
-const PALM_DRAW_THRESHOLD_PX = 90;
+const PALM_CONTACT_THRESHOLD_PX = 38;
+/** Apple Pencil 接地・ホバー・離脱後にタッチ入力を抑止するクールダウン時間（ms） */
+const PEN_PALM_COOLDOWN_MS = 450;
+/** 1本指パン開始時の誤接触デッドゾーン（px） */
+const PAN_START_DEADZONE_PX = 8;
 /** 2本指回転の誤爆防止デッドゾーン（ラジアン: 約10°） */
 const ROTATION_UNLOCK_RAD = (10 * Math.PI) / 180;
 
@@ -59,13 +66,21 @@ export class CanvasInputController {
   private stylusOnly: boolean;
   private panMode: boolean;
   private multiFingerTapUndo: boolean;
+  private strictPalmRejection: boolean;
 
   private drawingPointerId: number | null = null;
   private activePenPointerId: number | null = null;
+  /** 最後に Apple Pencil の接地・ホバー・離脱を検知した時刻（パームクールダウン用） */
+  private lastPenActivityTime = 0;
+  /** パーム判定またはメニュー閉じで無視中の pointerId 集合 */
+  private readonly ignoredPointerIds = new Set<number>();
 
   private panningPointerId: number | null = null;
+  private panStartX = 0;
+  private panStartY = 0;
   private panLastX = 0;
   private panLastY = 0;
+  private panMovedBeyondDeadzone = false;
   private spacePressed = false;
 
   // 2本指ピンチ＆回転アンカー状態
@@ -96,6 +111,7 @@ export class CanvasInputController {
     this.stylusOnly = options.stylusOnly ?? true;
     this.panMode = options.panMode ?? false;
     this.multiFingerTapUndo = options.multiFingerTapUndo ?? true;
+    this.strictPalmRejection = options.strictPalmRejection ?? false;
 
     this.updateCursor();
     this.bindEvents();
@@ -120,6 +136,10 @@ export class CanvasInputController {
 
   public setMultiFingerTapUndo(enabled: boolean): void {
     this.multiFingerTapUndo = enabled;
+  }
+
+  public setStrictPalmRejection(enabled: boolean): void {
+    this.strictPalmRejection = enabled;
   }
 
   public destroy(): void {
@@ -235,21 +255,41 @@ export class CanvasInputController {
     };
   }
 
-  private isLargePalmForDrawing(e: PointerEvent): boolean {
+  private isPalmTouch(e: PointerEvent): boolean {
     if (e.pointerType !== 'touch') return false;
-    return e.width > PALM_DRAW_THRESHOLD_PX || e.height > PALM_DRAW_THRESHOLD_PX;
+    if (e.width > PALM_CONTACT_THRESHOLD_PX || e.height > PALM_CONTACT_THRESHOLD_PX) {
+      return true;
+    }
+    return false;
+  }
+
+  private isInPenPalmCooldown(): boolean {
+    if (this.activePenPointerId !== null) return true;
+    return Date.now() - this.lastPenActivityTime < PEN_PALM_COOLDOWN_MS;
   }
 
   private readonly handlePointerDown = (e: PointerEvent): void => {
-    // 1. パームリジェクション: スタイラスが実際に接地している間だけタッチを無視
-    if (e.pointerType === 'touch' && this.activePenPointerId !== null) {
+    // 0. メニュー（ポップオーバー）表示中のキャンバス外タッチ → 閉じるだけ（書かない・動かさない）
+    if (this.callbacks.onBeforeCanvasPointerDown?.()) {
+      this.ignoredPointerIds.add(e.pointerId);
       return;
+    }
+
+    // 1. パームリジェクション:
+    //    - Apple Pencil 接地中 / 近接ホバー直後 / ペン離脱後 450ms 以内のタッチを無視
+    //    - 接触面積が手のひらサイズ（>38px）のタッチを無視
+    if (e.pointerType === 'touch') {
+      if (this.isInPenPalmCooldown() || this.isPalmTouch(e)) {
+        this.ignoredPointerIds.add(e.pointerId);
+        return;
+      }
     }
 
     // 2. スタイラス入力（Apple Pencil等）
     if (e.pointerType === 'pen') {
       this.activePenPointerId = e.pointerId;
-      // 進行中のタッチ操作をクリアしてペンを最優先
+      this.lastPenActivityTime = Date.now();
+      // 進行中のタッチ操作（手のひらの誤パン等）を即座にキャンセルしてペンを最優先
       this.touchPointers.clear();
       this.isPinching = false;
 
@@ -316,15 +356,13 @@ export class CanvasInputController {
 
       // 1本指タッチ
       if (this.touchPointers.size === 1) {
+        // パームガード強化モード: 1本指タッチは一切パンせず、2本指操作のみ許可（手のひらモード時は除く）
+        if (this.strictPalmRejection && !this.panMode) {
+          return;
+        }
         if (this.stylusOnly || this.panMode) {
-          // スタイラス専用ON または 手のひらモード: 指は常に自由パン（パーム判定で弾かない！）
           this.startPanning(e);
         } else {
-          // 指描画モード: 極端に大きい手のひら接触だけ除外して描画
-          if (this.isLargePalmForDrawing(e)) {
-            this.touchPointers.delete(e.pointerId);
-            return;
-          }
           this.startDrawing(e);
         }
       }
@@ -332,6 +370,15 @@ export class CanvasInputController {
   };
 
   private readonly handlePointerMove = (e: PointerEvent): void => {
+    // Apple Pencil ホバー（近接）検知: ペンが画面上にある間は常にクールダウンを更新しパームを抑止
+    if (e.pointerType === 'pen') {
+      this.lastPenActivityTime = Date.now();
+    }
+
+    if (this.ignoredPointerIds.has(e.pointerId)) {
+      return;
+    }
+
     // 2本指ピンチズーム＆パン＆回転
     if (e.pointerType === 'touch' && this.touchPointers.has(e.pointerId)) {
       const local = this.getLocalPoint(e.clientX, e.clientY);
@@ -350,9 +397,20 @@ export class CanvasInputController {
       }
     }
 
-    // 1本指 / マウス パン中
+    // 1本指 / マウス パン中（タッチ時はマイクロデッドゾーン8pxで手のひら誤接触による画面揺れを防止）
     if (this.panningPointerId === e.pointerId) {
       const local = this.getLocalPoint(e.clientX, e.clientY);
+      if (!this.panMovedBeyondDeadzone) {
+        if (
+          e.pointerType === 'mouse' ||
+          Math.hypot(local.x - this.panStartX, local.y - this.panStartY) >= PAN_START_DEADZONE_PX
+        ) {
+          this.panMovedBeyondDeadzone = true;
+          this.panLastX = local.x;
+          this.panLastY = local.y;
+        }
+        return;
+      }
       const dx = local.x - this.panLastX;
       const dy = local.y - this.panLastY;
       this.panLastX = local.x;
@@ -389,8 +447,14 @@ export class CanvasInputController {
   };
 
   private releasePointer(e: PointerEvent, cancelled: boolean): void {
+    if (this.ignoredPointerIds.has(e.pointerId)) {
+      this.ignoredPointerIds.delete(e.pointerId);
+      return;
+    }
+
     if (e.pointerId === this.activePenPointerId) {
       this.activePenPointerId = null;
+      this.lastPenActivityTime = Date.now();
     }
 
     if (e.pointerType === 'touch') {
@@ -415,13 +479,21 @@ export class CanvasInputController {
         this.isPinching = false;
         this.callbacks.onCameraCommit?.(this.callbacks.getCamera());
 
-        // 2本指から1本離したとき、残った1本でそのまま滑らかにパン継続（スタイラス専用/手のひら時）
-        if (!cancelled && this.touchPointers.size === 1 && (this.stylusOnly || this.panMode)) {
+        // 2本指から1本離したとき、残った1本でそのまま滑らかにパン継続（パームガード強化時は除く）
+        if (
+          !cancelled &&
+          this.touchPointers.size === 1 &&
+          !this.strictPalmRejection &&
+          (this.stylusOnly || this.panMode)
+        ) {
           const remaining = Array.from(this.touchPointers.values())[0];
           if (remaining) {
             this.panningPointerId = remaining.id;
+            this.panStartX = remaining.x;
+            this.panStartY = remaining.y;
             this.panLastX = remaining.x;
             this.panLastY = remaining.y;
+            this.panMovedBeyondDeadzone = true;
           }
         }
       }
@@ -496,8 +568,11 @@ export class CanvasInputController {
   private startPanning(e: PointerEvent): void {
     this.panningPointerId = e.pointerId;
     const local = this.getLocalPoint(e.clientX, e.clientY);
+    this.panStartX = local.x;
+    this.panStartY = local.y;
     this.panLastX = local.x;
     this.panLastY = local.y;
+    this.panMovedBeyondDeadzone = e.pointerType === 'mouse';
     if (e.pointerType === 'mouse') {
       this.updateCursor(true);
     }

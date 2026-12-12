@@ -227,8 +227,9 @@ function drawVectorStroke(
 
   const resolvedCssColor = resolveInkColor(stroke.color, renderTheme);
   const pdfColor = cssColorToPdfRgb(resolvedCssColor);
-  const isHighlighter = stroke.penId === 'highlighter';
-  const isDashed = stroke.penId === 'dashed';
+  const baseStyle = stroke.penProfile?.baseStyle ?? stroke.penId;
+  const isHighlighter = baseStyle === 'highlighter';
+  const isDashed = baseStyle === 'dashed';
   const opacity = isHighlighter ? Math.min(0.42, stroke.opacity) : stroke.opacity;
 
   // 1点のみのストロークはベクター円として描画
@@ -356,8 +357,9 @@ export async function generateVectorPdf(
     }
 
     // 4. 全ストロークを真のベクターパスとして描画（マーカーを背面寄り、通常ペンを前面に）
-    const highlighters = page.strokes.filter((s) => s.penId === 'highlighter');
-    const others = page.strokes.filter((s) => s.penId !== 'highlighter');
+    const isHl = (s: Stroke) => (s.penProfile?.baseStyle ?? s.penId) === 'highlighter';
+    const highlighters = page.strokes.filter(isHl);
+    const others = page.strokes.filter((s) => !isHl(s));
     for (const stroke of [...highlighters, ...others]) {
       drawVectorStroke(pdfPage, stroke, offsetX, offsetY, pdfH, effectiveTheme);
     }
@@ -390,6 +392,7 @@ export async function exportAndSaveVectorPdf(
   const file = new File([blob], fileName, { type: 'application/pdf' });
 
   // 1. OS標準共有シート優先（iPad Safari / PWA 等）
+  // 注意: iPadOS では title / text を同時に渡すと「"ファイル"に保存」時に余計な .txt ファイルが生成されるため files のみ渡す
   if (
     typeof navigator !== 'undefined' &&
     typeof navigator.share === 'function' &&
@@ -399,7 +402,6 @@ export async function exportAndSaveVectorPdf(
     try {
       await navigator.share({
         files: [file],
-        title: notebook.title || 'CanvasNote',
       });
       return 'shared';
     } catch (err) {
