@@ -15,6 +15,7 @@ import {
   toggleNotebookFavorite,
   updateNotebookCover,
 } from './storage/db';
+import { SyncEngine, type SyncStateSnapshot } from './sync/syncEngine';
 import type {
   BackgroundSettings,
   Folder,
@@ -25,12 +26,13 @@ import type {
   PageSizePreset,
 } from './types/note';
 import { CanvasView } from './ui/canvasView';
-import { HomeView } from './ui/home';
+import { HomeView, type HomeSyncBadge } from './ui/home';
+import { SyncModal } from './ui/syncModal';
 
 /**
  * CanvasNote エントリポイント
  * ホーム画面（HomeView）と2枚Canvas描画画面（CanvasView）を切り替え、
- * IndexedDB への自動保存・フォルダ管理・永続ストレージ要求を管理する。
+ * IndexedDB への自動保存・フォルダ管理・Googleドライブ差分同期を統括する。
  */
 
 const root = document.getElementById('app');
@@ -38,8 +40,59 @@ if (!root) {
   throw new Error('#app element not found');
 }
 
+// 同期モーダル用ホスト（HomeView の再描画に巻き込まれないよう独立マウント）
+const syncModalHost = document.createElement('div');
+syncModalHost.className = 'hidden';
+document.body.appendChild(syncModalHost);
+
 let activeHomeView: HomeView | null = null;
 let activeCanvasView: CanvasView | null = null;
+
+function toSyncBadge(snapshot: SyncStateSnapshot): HomeSyncBadge {
+  switch (snapshot.status) {
+    case 'syncing':
+      return { status: 'syncing', label: '同期中...' };
+    case 'synced':
+      return { status: 'synced', label: 'Drive同期済み' };
+    case 'offline':
+      return { status: 'offline', label: 'オフライン' };
+    case 'error':
+      return { status: 'error', label: '同期エラー' };
+    case 'idle':
+      return { status: 'idle', label: 'Drive連携中' };
+    default:
+      return { status: 'disconnected', label: 'Drive同期' };
+  }
+}
+
+const syncEngine = new SyncEngine({
+  onStateChange: (snapshot) => {
+    activeHomeView?.updateSyncBadge(toSyncBadge(snapshot));
+    syncModal.updateSnapshot(snapshot);
+  },
+  onDataChanged: () => {
+    void refreshHomeData();
+  },
+});
+
+const syncModal = new SyncModal(syncModalHost, syncEngine.getSnapshot(), {
+  onClose: () => syncModal.close(),
+  onConnectAndSync: () => {
+    void syncEngine.connectAndSync();
+  },
+  onSyncNow: () => {
+    void syncEngine.syncNow({ interactive: true });
+  },
+  onDisconnect: () => {
+    syncEngine.disconnect();
+  },
+  onToggleAutoSync: (enabled) => {
+    syncEngine.setAutoSyncEnabled(enabled);
+  },
+  onBackupRestored: () => {
+    void refreshHomeData();
+  },
+});
 
 const autoSaver = createAutoSaver(350, {
   onSaving: () => {
@@ -47,6 +100,7 @@ const autoSaver = createAutoSaver(350, {
   },
   onSaved: () => {
     activeCanvasView?.setSaveStatus('saved');
+    syncEngine.notifyLocalChange();
   },
   onError: (err) => {
     console.error('[CanvasNote] Auto-save failed:', err);
@@ -66,12 +120,15 @@ function unmountCurrentView(): void {
 }
 
 async function refreshHomeData(): Promise<void> {
+  if (!activeHomeView) return;
   const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
-  activeHomeView?.updateData(notebooks, folders);
+  activeHomeView.updateData(notebooks, folders);
 }
 
 async function openHome(): Promise<void> {
   await autoSaver.flush();
+  // ノート編集からホームへ戻った区切りで未同期差分を省電力送信
+  syncEngine.flushIfDirty();
   unmountCurrentView();
 
   const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
@@ -108,9 +165,13 @@ async function openHome(): Promise<void> {
       onDeleteFolder: (folderId) => {
         void handleDeleteFolder(folderId);
       },
+      onOpenSyncModal: () => {
+        syncModal.open(syncEngine.getSnapshot());
+      },
     },
     notebooks,
     folders,
+    toSyncBadge(syncEngine.getSnapshot()),
   );
 }
 
@@ -147,6 +208,7 @@ async function handleCreateNotebook(options: {
   pageOrientation?: PageOrientation;
 }): Promise<void> {
   const created = await createNotebook(options);
+  syncEngine.notifyLocalChange();
   openCanvas(created);
 }
 
@@ -154,26 +216,31 @@ async function handleRenameNotebook(id: string, nextTitle: string): Promise<void
   const target = await getNotebook(id);
   if (!target) return;
   await saveNotebook({ ...target, title: nextTitle });
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleDeleteNotebook(id: string): Promise<void> {
   await deleteNotebook(id);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleToggleFavorite(id: string): Promise<void> {
   await toggleNotebookFavorite(id);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleMoveNotebook(id: string, folderId: string | null): Promise<void> {
   await moveNotebookToFolder(id, folderId);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleUpdateCover(id: string, cover: NotebookCover): Promise<void> {
   await updateNotebookCover(id, cover);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
@@ -183,16 +250,19 @@ async function handleCreateFolder(options: {
   color: string;
 }): Promise<void> {
   await createFolder(options);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleUpdateFolder(folder: Folder): Promise<void> {
   await saveFolder(folder);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
 async function handleDeleteFolder(folderId: string): Promise<void> {
   await deleteFolderMoveChildrenToRoot(folderId);
+  syncEngine.notifyLocalChange();
   await refreshHomeData();
 }
 
@@ -209,6 +279,12 @@ async function bootstrap(): Promise<void> {
   }
 
   await openHome();
+
+  // 起動時自動同期（連携済み＆オンライン時のみサイレント実行）
+  const snap = syncEngine.getSnapshot();
+  if (snap.linked && snap.autoSyncEnabled && navigator.onLine) {
+    void syncEngine.syncNow({ interactive: false });
+  }
 }
 
 window.addEventListener('beforeunload', () => {

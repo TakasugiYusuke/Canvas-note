@@ -4,6 +4,7 @@ import {
   createEmptyNotebook,
   toNotebookSummary,
   type BackgroundSettings,
+  type DeletedItemRecord,
   type Folder,
   type Notebook,
   type NotebookCover,
@@ -11,6 +12,7 @@ import {
   type NotebookSummary,
   type PageOrientation,
   type PageSizePreset,
+  type SyncMetaRecord,
 } from '../types/note';
 
 /** 画像・PDFページなどのバイナリ実体レコード */
@@ -26,6 +28,8 @@ class CanvasNoteDatabase extends Dexie {
   notebooks!: EntityTable<Notebook, 'id'>;
   assetBlobs!: EntityTable<AssetBlobRecord, 'key'>;
   folders!: EntityTable<Folder, 'id'>;
+  syncMeta!: EntityTable<SyncMetaRecord, 'id'>;
+  deletedItems!: EntityTable<DeletedItemRecord, 'id'>;
 
   constructor() {
     super('CanvasNoteDB');
@@ -48,6 +52,13 @@ class CanvasNoteDatabase extends Dexie {
             if (nb.isFavorite === undefined) nb.isFavorite = false;
           });
       });
+    this.version(3).stores({
+      notebooks: 'id, updatedAt, mode, title, folderId, isFavorite',
+      assetBlobs: 'key, notebookId, createdAt',
+      folders: 'id, parentId, order, updatedAt, name',
+      syncMeta: 'id, kind, driveFileId, lastSyncedAt',
+      deletedItems: 'id, kind, deletedAt',
+    });
   }
 }
 
@@ -128,11 +139,13 @@ export async function saveNotebook(notebook: Notebook): Promise<Notebook> {
   return updated;
 }
 
-/** ノートと紐づくアセットBlobをまとめて削除する */
+/** ノートと紐づくアセットBlobをまとめて削除する（同期用トゥームストーンも記録） */
 export async function deleteNotebook(id: string): Promise<void> {
-  await db.transaction('rw', db.notebooks, db.assetBlobs, async () => {
+  const now = Date.now();
+  await db.transaction('rw', db.notebooks, db.assetBlobs, db.deletedItems, async () => {
     await db.notebooks.delete(id);
     await db.assetBlobs.where('notebookId').equals(id).delete();
+    await db.deletedItems.put({ id, kind: 'notebook', deletedAt: now });
   });
 }
 
@@ -202,7 +215,7 @@ export async function saveFolder(folder: Folder): Promise<Folder> {
  */
 export async function deleteFolderMoveChildrenToRoot(folderId: string): Promise<void> {
   const now = Date.now();
-  await db.transaction('rw', db.folders, db.notebooks, async () => {
+  await db.transaction('rw', db.folders, db.notebooks, db.deletedItems, async () => {
     const childFolders = await db.folders.where('parentId').equals(folderId).toArray();
     for (const child of childFolders) {
       await db.folders.put({ ...child, parentId: null, updatedAt: now });
@@ -214,7 +227,54 @@ export async function deleteFolderMoveChildrenToRoot(folderId: string): Promise<
     }
 
     await db.folders.delete(folderId);
+    await db.deletedItems.put({ id: folderId, kind: 'folder', deletedAt: now });
   });
+}
+
+// ---- Googleドライブ同期用ヘルパー（Task 9） ----
+
+export async function listSyncMeta(): Promise<SyncMetaRecord[]> {
+  return db.syncMeta.toArray();
+}
+
+export async function putSyncMeta(record: SyncMetaRecord): Promise<void> {
+  await db.syncMeta.put(record);
+}
+
+export async function deleteSyncMeta(id: string): Promise<void> {
+  await db.syncMeta.delete(id);
+}
+
+export async function listDeletedItems(): Promise<DeletedItemRecord[]> {
+  return db.deletedItems.toArray();
+}
+
+export async function clearDeletedItem(id: string): Promise<void> {
+  await db.deletedItems.delete(id);
+}
+
+/** 同期ダウンロード時に updatedAt を書き換えずにそのまま保存する */
+export async function putNotebookRaw(notebook: Notebook): Promise<void> {
+  await db.notebooks.put(notebook);
+}
+
+/** 同期ダウンロード時に updatedAt を書き換えずにフォルダを保存する */
+export async function putFolderRaw(folder: Folder): Promise<void> {
+  await db.folders.put(folder);
+}
+
+/** 同期反映による削除（トゥームストーンを増やさない） */
+export async function deleteNotebookRaw(id: string): Promise<void> {
+  await db.transaction('rw', db.notebooks, db.assetBlobs, db.syncMeta, async () => {
+    await db.notebooks.delete(id);
+    await db.assetBlobs.where('notebookId').equals(id).delete();
+    await db.syncMeta.delete(id);
+  });
+}
+
+/** 同期反映によるフォルダ削除（トゥームストーンを増やさない） */
+export async function deleteFolderRaw(id: string): Promise<void> {
+  await db.folders.delete(id);
 }
 
 /** アセットのバイナリ実体を保存する */

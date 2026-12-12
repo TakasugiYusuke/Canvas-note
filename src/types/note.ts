@@ -47,6 +47,22 @@ export interface Folder {
   updatedAt: number;
 }
 
+/** Googleドライブ同期用メタ情報（Dexie syncMeta テーブル） */
+export interface SyncMetaRecord {
+  id: string;
+  kind: 'notebook' | 'folders';
+  driveFileId: string;
+  lastSyncedUpdatedAt: number;
+  lastSyncedAt: number;
+}
+
+/** 削除同期用トゥームストーン（Dexie deletedItems テーブル） */
+export interface DeletedItemRecord {
+  id: string;
+  kind: 'notebook' | 'folder';
+  deletedAt: number;
+}
+
 /** ページサイズプリセット（無限キャンバス時は 'infinite'） */
 export type PageSizePreset = 'infinite' | 'a4' | 'b5' | 'letter' | 'custom';
 
