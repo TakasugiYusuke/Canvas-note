@@ -74,6 +74,29 @@ const STORAGE_STABILIZER_KEY = 'canvasnote:stabilizerStrength';
 const STORAGE_ERASER_RADIUS_KEY = 'canvasnote:eraserRadius';
 const STORAGE_MULTITAP_KEY = 'canvasnote:multiFingerTapUndo';
 const STORAGE_STRICT_PALM_KEY = 'canvasnote:strictPalmRejection';
+const STORAGE_PEN_PREFS_KEY = 'canvasnote:penPrefs';
+
+interface SavedPenPrefs {
+  activePenId: PenId;
+  penColor: string;
+  widthsByPenId: Record<string, number>;
+}
+
+const NORMAL_WIDTH_PRESETS = [
+  { label: '極細', width: 1.2, dotPx: 3 },
+  { label: '細', width: 1.8, dotPx: 5 },
+  { label: '中', width: 2.6, dotPx: 7 },
+  { label: '太', width: 4.0, dotPx: 10 },
+  { label: '極太', width: 6.5, dotPx: 14 },
+] as const;
+
+const HIGHLIGHTER_WIDTH_PRESETS = [
+  { label: '極細', width: 8, dotPx: 6 },
+  { label: '細', width: 12, dotPx: 9 },
+  { label: '中', width: 16, dotPx: 12 },
+  { label: '太', width: 22, dotPx: 15 },
+  { label: '極太', width: 30, dotPx: 18 },
+] as const;
 
 const PEN_COLORS = [
   { id: 'black', label: '黒', value: '#111827' },
@@ -201,6 +224,35 @@ function loadSavedStrictPalm(): boolean {
   }
 }
 
+function loadSavedPenPrefs(): SavedPenPrefs {
+  try {
+    const raw = localStorage.getItem(STORAGE_PEN_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedPenPrefs>;
+      const activePenId =
+        typeof parsed.activePenId === 'string' ? parsed.activePenId : 'fountain';
+      const penColor =
+        typeof parsed.penColor === 'string' && parsed.penColor ? parsed.penColor : '#111827';
+      const widthsByPenId =
+        parsed.widthsByPenId && typeof parsed.widthsByPenId === 'object'
+          ? parsed.widthsByPenId
+          : {};
+      return { activePenId, penColor, widthsByPenId };
+    }
+  } catch {
+    // ignore
+  }
+  return { activePenId: 'fountain', penColor: '#111827', widthsByPenId: {} };
+}
+
+function savePenPrefs(prefs: SavedPenPrefs): void {
+  try {
+    localStorage.setItem(STORAGE_PEN_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * キャンバス画面UIシェル
  * - 左上固定ナビピル（ホームへ戻る・タイトル・ページ切替/追加・ページ一覧）
@@ -216,10 +268,11 @@ export class CanvasView {
   private activeStroke: Stroke | null = null;
 
   private toolMode: ToolMode = 'pen';
-  private penId: PenId = 'fountain';
-  private penColor: string = PEN_COLORS[0].value;
-  private penWidth = 1.8;
-  private penOpacity = 1;
+  private penPrefs: SavedPenPrefs = loadSavedPenPrefs();
+  private penId: PenId;
+  private penColor: string;
+  private penWidth: number;
+  private penOpacity: number;
   private eraserRadius: number = loadSavedEraserRadius();
   private isAddingCustomPen = false;
   private customPenDraftName = '';
@@ -285,6 +338,11 @@ export class CanvasView {
     this.container = container;
     this.notebook = notebook;
     this.callbacks = callbacks;
+    const restoredDef = getPenDefinition(this.penPrefs.activePenId);
+    this.penId = restoredDef.id;
+    this.penColor = this.penPrefs.penColor;
+    this.penWidth = this.penPrefs.widthsByPenId[restoredDef.id] ?? restoredDef.defaultWidth;
+    this.penOpacity = restoredDef.defaultOpacity;
     this.camera = { ...this.getActivePage().camera };
     this.stabilizer = new StrokeStabilizer(loadSavedStabilizerConfig());
 
@@ -1996,21 +2054,38 @@ export class CanvasView {
         }
 
         <div class="space-y-2">
-          <div class="flex items-center justify-between text-sm">
-            <label for="width-slider" class="font-medium">太さ</label>
-            <span data-width-value class="font-semibold tabular-nums" style="color: var(--cn-text-muted);">${this.penWidth.toFixed(1)}px</span>
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium" style="color: var(--cn-text-muted);">太さ</span>
+            <span class="font-semibold tabular-nums" style="color: var(--cn-text);">${this.penWidth.toFixed(1)}px</span>
           </div>
-          <input
-            id="width-slider"
-            type="range"
-            min="0.8"
-            max="20"
-            step="0.2"
-            value="${this.penWidth}"
-            data-width-slider
-            style="touch-action: pan-x; accent-color: var(--cn-accent);"
-            class="w-full h-2 rounded-lg cursor-pointer"
-          />
+          <div class="grid grid-cols-5 gap-1.5">
+            ${(getPenDefinition(this.penId).baseStyle === 'highlighter'
+              ? HIGHLIGHTER_WIDTH_PRESETS
+              : NORMAL_WIDTH_PRESETS
+            )
+              .map((preset) => {
+                const active = Math.abs(this.penWidth - preset.width) < 0.25;
+                return `
+                  <button
+                    type="button"
+                    data-select-width="${preset.width}"
+                    class="cn-btn flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-xl border text-[11px] font-medium"
+                    style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                      active ? 'var(--cn-active-bg)' : 'transparent'
+                    }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                  >
+                    <span class="h-5 flex items-center justify-center">
+                      <span
+                        class="rounded-full"
+                        style="width: ${preset.dotPx}px; height: ${preset.dotPx}px; background-color: currentColor;"
+                      ></span>
+                    </span>
+                    <span>${preset.label}</span>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
         </div>
 
         <div class="flex items-center justify-between pt-1">
@@ -2488,6 +2563,7 @@ export class CanvasView {
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-pen-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.penColor = btn.dataset.penColor || PEN_COLORS[0].value;
+        this.persistCurrentPenPrefs();
         this.setToolMode('pen');
       });
     });
@@ -2522,6 +2598,18 @@ export class CanvasView {
     );
   }
 
+  private persistCurrentPenPrefs(): void {
+    this.penPrefs = {
+      activePenId: this.penId,
+      penColor: this.penColor,
+      widthsByPenId: {
+        ...this.penPrefs.widthsByPenId,
+        [this.penId]: this.penWidth,
+      },
+    };
+    savePenPrefs(this.penPrefs);
+  }
+
   private bindPenPopoverEvents(): void {
     this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
       this.activePopover = 'none';
@@ -2536,8 +2624,10 @@ export class CanvasView {
         if (!nextId) return;
         const def = getPenDefinition(nextId);
         this.penId = def.id;
-        this.penWidth = def.defaultWidth;
+        // ペン種ごとに最後に使った太さを復元（勝手に初期値へ戻さない）
+        this.penWidth = this.penPrefs.widthsByPenId[def.id] ?? def.defaultWidth;
         this.penOpacity = def.defaultOpacity;
+        this.persistCurrentPenPrefs();
         this.setToolMode('pen');
         this.renderPopover();
       });
@@ -2548,27 +2638,33 @@ export class CanvasView {
         const id = btn.dataset.deleteCustomPen;
         if (!id) return;
         removeCustomPen(id);
+        delete this.penPrefs.widthsByPenId[id];
         if (this.penId === id) {
           const fallback = getPenDefinition('fountain');
           this.penId = fallback.id;
-          this.penWidth = fallback.defaultWidth;
+          this.penWidth = this.penPrefs.widthsByPenId[fallback.id] ?? fallback.defaultWidth;
           this.penOpacity = fallback.defaultOpacity;
         }
+        this.persistCurrentPenPrefs();
         this.renderToolbar();
         this.renderPopover();
       });
     });
 
-    const widthSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-width-slider]');
-    const widthLabel = this.popoverEl.querySelector<HTMLElement>('[data-width-value]');
-    widthSlider?.addEventListener('input', () => {
-      this.penWidth = Number(widthSlider.value);
-      if (widthLabel) widthLabel.textContent = `${this.penWidth.toFixed(1)}px`;
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-select-width]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextW = Number(btn.dataset.selectWidth);
+        if (!Number.isFinite(nextW)) return;
+        this.penWidth = nextW;
+        this.persistCurrentPenPrefs();
+        this.renderPopover();
+      });
     });
 
     const colorInput = this.popoverEl.querySelector<HTMLInputElement>('[data-custom-color]');
     colorInput?.addEventListener('input', () => {
       this.penColor = colorInput.value;
+      this.persistCurrentPenPrefs();
       this.setToolMode('pen');
     });
 
@@ -2632,6 +2728,7 @@ export class CanvasView {
       this.penId = created.id;
       this.penWidth = created.defaultWidth;
       this.penOpacity = created.defaultOpacity;
+      this.persistCurrentPenPrefs();
       this.isAddingCustomPen = false;
       this.customPenDraftName = '';
       this.setToolMode('pen');
