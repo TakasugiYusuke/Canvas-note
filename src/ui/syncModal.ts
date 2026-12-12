@@ -217,17 +217,23 @@ export class SyncModal {
                       target="_blank"
                       rel="noopener noreferrer"
                       class="text-blue-600 underline font-medium"
-                    >Google Cloud Console</a>
-                    でプロジェクトを作成し、<strong>Google Drive API</strong> を「有効にする」。
+                    >Google Drive API ページ</a>
+                    でプロジェクトを選択（または新規作成）し、<strong>「有効にする」</strong>を押す。
                   </li>
                   <li>
-                    「OAuth 同意画面」で <strong>外部</strong> を選び、アプリ名（CanvasNote）を入力。<strong>テストユーザー</strong>に自分の Gmail を追加（個人利用なら審査不要）。
+                    <a
+                      href="https://console.cloud.google.com/auth/overview"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-blue-600 underline font-medium"
+                    >Google Auth Platform（概要）</a>
+                    を開き、<strong>「開始」</strong>からアプリ名（CanvasNote）・メール・対象<strong>「外部」</strong>を入力して作成。
                   </li>
                   <li>
-                    「認証情報」→「OAuth クライアント ID」→ 種類は <strong>ウェブ アプリケーション</strong> を選択。
+                    左メニュー<strong>「対象」</strong>→ テストユーザーの<strong>「+ Add users」</strong>に自分の Gmail を追加。
                   </li>
                   <li>
-                    「<strong>承認済みの JavaScript 生成元</strong>」に下のURLを追加（リダイレクトURIは空欄でOK）：
+                    左メニュー<strong>「クライアント」</strong>→<strong>「+ クライアントを作成」</strong>→ 種類<strong>「ウェブ アプリケーション」</strong>を選び、<strong>「承認済みの JavaScript 生成元」</strong>に下のURLを追加（リダイレクトURIは空欄でOK）して作成：
                     <div class="mt-1 flex items-center gap-1.5">
                       <code class="flex-1 min-w-0 px-2 py-1 rounded bg-slate-100 text-slate-800 text-[11px] truncate">${escapeHtml(currentOrigin)}</code>
                       <button
@@ -238,7 +244,7 @@ export class SyncModal {
                     </div>
                   </li>
                   <li>
-                    発行された <strong>クライアントID</strong> を下に貼って「保存」→ 上の連携ボタンを押す。
+                    発行された<strong>クライアント ID</strong>（シークレットは不要）を下に貼って「保存」→ 上の連携ボタンを押す（初回のみ「詳細」→「CanvasNoteに移動」で許可）。
                   </li>
                 </ol>
 
