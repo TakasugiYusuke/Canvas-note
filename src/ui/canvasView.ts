@@ -15,7 +15,13 @@ import {
   type PdfPageScope,
 } from '../io/pdfExporter';
 import { addCustomPen, getAllPens, getPenDefinition, removeCustomPen } from '../pens/registry';
-import { clampStrength, StrokeStabilizer } from '../pens/stabilizer';
+import {
+  clampStrength,
+  DEFAULT_STABILIZER_CONFIG,
+  StrokeStabilizer,
+  type PreStabilizerMode,
+  type StabilizerConfig,
+} from '../pens/stabilizer';
 import { PixelEraserSession } from '../tools/eraser';
 import { HistoryManager } from '../tools/history';
 import {
@@ -63,6 +69,7 @@ type PopoverKind = 'none' | 'pen' | 'stabilizer' | 'eraser' | 'bg';
 type LassoInteraction = 'none' | 'drawing' | 'moving' | 'scaling';
 
 const STORAGE_DOCK_KEY = 'canvasnote:toolbarDock';
+const STORAGE_STABILIZER_CONFIG_KEY = 'canvasnote:stabilizerConfig';
 const STORAGE_STABILIZER_KEY = 'canvasnote:stabilizerStrength';
 const STORAGE_ERASER_RADIUS_KEY = 'canvasnote:eraserRadius';
 const STORAGE_MULTITAP_KEY = 'canvasnote:multiFingerTapUndo';
@@ -76,14 +83,44 @@ const PEN_COLORS = [
   { id: 'orange', label: 'オレンジ', value: '#f97316' },
 ] as const;
 
-/** 手ブレ補正 5段階プリセット */
-const STABILIZER_PRESETS = [
-  { label: 'オフ', value: 0, desc: '補正なし・最速追従' },
-  { label: '弱', value: 25, desc: 'わずかな揺れを軽減' },
-  { label: '標準', value: 50, desc: 'バランス重視' },
-  { label: '強', value: 70, desc: 'きれいな曲線向け' },
-  { label: '最強', value: 90, desc: '定規・図解向け' },
-] as const;
+/** 手ブレ補正クイックプリセット（事前補正＋事後補正の組み合わせ） */
+const STABILIZER_QUICK_PRESETS: {
+  id: string;
+  label: string;
+  desc: string;
+  config: StabilizerConfig;
+}[] = [
+  {
+    id: 'off',
+    label: 'オフ',
+    desc: '完全生入力・遅延ゼロ',
+    config: { preMode: 'one-euro', preStrength: 0, postStrength: 0 },
+  },
+  {
+    id: 'note',
+    label: 'ノート標準',
+    desc: '速度適応＋軽め後補正',
+    config: { preMode: 'one-euro', preStrength: 35, postStrength: 25 },
+  },
+  {
+    id: 'post-only',
+    label: '遅延ゼロ後補正',
+    desc: '描き心地そのまま・離し後整形',
+    config: { preMode: 'one-euro', preStrength: 0, postStrength: 60 },
+  },
+  {
+    id: 'rope',
+    label: '引っ張り糸',
+    desc: '震えゼロ・角を保つ',
+    config: { preMode: 'rope', preStrength: 55, postStrength: 15 },
+  },
+];
+
+const PRE_MODE_OPTIONS: { id: PreStabilizerMode; label: string; desc: string }[] = [
+  { id: 'one-euro', label: '速度適応', desc: '遅いときだけ強く補正・速書き低遅延' },
+  { id: 'weighted', label: '移動平均', desc: 'Procreate/クリスタ風の滑らかカーブ' },
+  { id: 'rope', label: '引っ張り糸', desc: '仮想の糸で引き、震えを強力遮断' },
+];
 
 const THEME_OPTIONS: { id: BackgroundTheme; label: string }[] = [
   { id: 'white', label: '白' },
@@ -107,17 +144,13 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function getStabilizerPresetLabel(value: number): string {
-  let closest: (typeof STABILIZER_PRESETS)[number] = STABILIZER_PRESETS[2];
-  let minDiff = Infinity;
-  for (const p of STABILIZER_PRESETS) {
-    const d = Math.abs(p.value - value);
-    if (d < minDiff) {
-      minDiff = d;
-      closest = p;
-    }
+function getStabilizerBadgeLabel(cfg: StabilizerConfig): string {
+  if (cfg.preStrength <= 0 && cfg.postStrength <= 0) return 'オフ';
+  if (cfg.preStrength <= 0 && cfg.postStrength > 0) return '後のみ';
+  if (cfg.preStrength > 0 && cfg.postStrength <= 0) {
+    return cfg.preMode === 'rope' ? '糸のみ' : '前のみ';
   }
-  return closest.label;
+  return cfg.preMode === 'rope' ? '糸+後' : '前+後';
 }
 
 function loadSavedDock(): DockEdge {
@@ -130,14 +163,38 @@ function loadSavedDock(): DockEdge {
   return 'top';
 }
 
-function loadSavedStabilizer(): number {
+function loadSavedStabilizerConfig(): StabilizerConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_STABILIZER_KEY);
-    if (raw !== null) return clampStrength(Number(raw));
+    const rawJson = localStorage.getItem(STORAGE_STABILIZER_CONFIG_KEY);
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson) as Partial<StabilizerConfig>;
+      const preMode: PreStabilizerMode =
+        parsed.preMode === 'weighted' || parsed.preMode === 'rope' || parsed.preMode === 'one-euro'
+          ? parsed.preMode
+          : 'one-euro';
+      return {
+        preMode,
+        preStrength: clampStrength(parsed.preStrength ?? DEFAULT_STABILIZER_CONFIG.preStrength),
+        postStrength: clampStrength(parsed.postStrength ?? DEFAULT_STABILIZER_CONFIG.postStrength),
+      };
+    }
+    const legacy = localStorage.getItem(STORAGE_STABILIZER_KEY);
+    if (legacy !== null) {
+      const n = clampStrength(Number(legacy));
+      return { preMode: 'one-euro', preStrength: n, postStrength: Math.round(n * 0.5) };
+    }
   } catch {
     // ignore
   }
-  return 50;
+  return { ...DEFAULT_STABILIZER_CONFIG };
+}
+
+function saveStabilizerConfig(cfg: StabilizerConfig): void {
+  try {
+    localStorage.setItem(STORAGE_STABILIZER_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
 }
 
 function loadSavedEraserRadius(): number {
@@ -256,7 +313,7 @@ export class CanvasView {
     this.notebook = notebook;
     this.callbacks = callbacks;
     this.camera = { ...this.getActivePage().camera };
-    this.stabilizer = new StrokeStabilizer(loadSavedStabilizer());
+    this.stabilizer = new StrokeStabilizer(loadSavedStabilizerConfig());
 
     this.mountDom();
     this.initEngine();
@@ -1607,8 +1664,8 @@ export class CanvasView {
     const vertical = this.isVerticalDock();
     const theme = this.notebook.background.theme;
     const activePen = getPenDefinition(this.penId);
-    const stabVal = this.stabilizer.getStrength();
-    const stabLabel = getStabilizerPresetLabel(stabVal);
+    const stabCfg = this.stabilizer.getConfig();
+    const stabLabel = getStabilizerBadgeLabel(stabCfg);
     const canUndo = this.history.canUndo();
     const canRedo = this.history.canRedo();
 
@@ -2070,35 +2127,91 @@ export class CanvasView {
       return;
     }
 
-    // 2. 手ブレ補正専用ポップオーバー（5段階プリセット選択）
+    // 2. 手ブレ補正専用ポップオーバー（事前補正・事後補正を独立設定）
     if (this.activePopover === 'stabilizer') {
-      const currentVal = this.stabilizer.getStrength();
+      const cfg = this.stabilizer.getConfig();
+      const activePreMode = PRE_MODE_OPTIONS.find((m) => m.id === cfg.preMode) ?? PRE_MODE_OPTIONS[0];
+
       el.innerHTML = `
         <div class="flex items-center justify-between">
-          <span class="text-sm font-semibold">手ブレ補正</span>
+          <span class="text-sm font-semibold">手ブレ補正（事前 / 事後）</span>
           <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
         </div>
 
-        <div class="space-y-1.5">
-          ${STABILIZER_PRESETS.map((preset) => {
-            const active = Math.abs(currentVal - preset.value) <= 6;
+        <!-- クイックプリセット -->
+        <div class="grid grid-cols-2 gap-1.5">
+          ${STABILIZER_QUICK_PRESETS.map((preset) => {
+            const active =
+              cfg.preMode === preset.config.preMode &&
+              cfg.preStrength === preset.config.preStrength &&
+              cfg.postStrength === preset.config.postStrength;
             return `
               <button
                 type="button"
-                data-select-stabilizer="${preset.value}"
-                class="cn-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl border text-left"
+                data-stab-preset="${preset.id}"
+                class="cn-btn px-2.5 py-2 rounded-xl border text-left"
                 style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
                   active ? 'var(--cn-active-bg)' : 'transparent'
                 }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
               >
-                <div>
-                  <div class="text-sm font-semibold">${preset.label}</div>
-                  <div class="text-xs opacity-75">${preset.desc}</div>
-                </div>
-                <span class="text-xs font-semibold tabular-nums">${preset.value}%</span>
+                <div class="text-xs font-semibold">${preset.label}</div>
+                <div class="text-[10px] opacity-75 truncate">${preset.desc}</div>
               </button>
             `;
           }).join('')}
+        </div>
+
+        <!-- 事前補正（描画中リアルタイム） -->
+        <div class="pt-2 border-t space-y-2" style="border-color: var(--cn-border);">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold">事前補正（描画中）</span>
+            <span data-pre-stab-val class="font-semibold tabular-nums" style="color: var(--cn-accent);">${cfg.preStrength}%</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1">
+            ${PRE_MODE_OPTIONS.map((m) => {
+              const active = cfg.preMode === m.id;
+              return `
+                <button
+                  type="button"
+                  data-stab-pre-mode="${m.id}"
+                  class="cn-btn py-1.5 px-1 rounded-lg border text-[11px] font-medium"
+                  style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    active ? 'var(--cn-active-bg)' : 'transparent'
+                  }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                >${m.label}</button>
+              `;
+            }).join('')}
+          </div>
+          <div class="text-[11px]" style="color: var(--cn-text-muted);">${activePreMode.desc}</div>
+          <input
+            type="range"
+            min="0"
+            max="90"
+            step="5"
+            value="${cfg.preStrength}"
+            data-pre-stab-slider
+            style="touch-action: pan-x; accent-color: var(--cn-accent);"
+            class="w-full h-2 rounded-lg cursor-pointer"
+          />
+        </div>
+
+        <!-- 事後補正（ペン離し後・角保護付き） -->
+        <div class="pt-2 border-t space-y-1.5" style="border-color: var(--cn-border);">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold">事後補正（離し後・角を保持）</span>
+            <span data-post-stab-val class="font-semibold tabular-nums" style="color: var(--cn-accent);">${cfg.postStrength}%</span>
+          </div>
+          <div class="text-[11px]" style="color: var(--cn-text-muted);">描画遅延ゼロ。漢字の折れ角を残しつつガタつきを整えます</div>
+          <input
+            type="range"
+            min="0"
+            max="90"
+            step="5"
+            value="${cfg.postStrength}"
+            data-post-stab-slider
+            style="touch-action: pan-x; accent-color: var(--cn-accent);"
+            class="w-full h-2 rounded-lg cursor-pointer"
+          />
         </div>
       `;
       this.bindStabilizerPopoverEvents();
@@ -2569,19 +2682,45 @@ export class CanvasView {
       this.renderPopover();
     });
 
-    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-select-stabilizer]').forEach((btn) => {
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-stab-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const val = clampStrength(Number(btn.dataset.selectStabilizer));
-        this.stabilizer.setStrength(val);
-        try {
-          localStorage.setItem(STORAGE_STABILIZER_KEY, String(val));
-        } catch {
-          // ignore
-        }
-        this.activePopover = 'none';
+        const preset = STABILIZER_QUICK_PRESETS.find((p) => p.id === btn.dataset.stabPreset);
+        if (!preset) return;
+        this.stabilizer.setConfig(preset.config);
+        saveStabilizerConfig(this.stabilizer.getConfig());
         this.renderToolbar();
         this.renderPopover();
       });
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-stab-pre-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.stabPreMode as PreStabilizerMode;
+        this.stabilizer.setConfig({ preMode: mode });
+        saveStabilizerConfig(this.stabilizer.getConfig());
+        this.renderToolbar();
+        this.renderPopover();
+      });
+    });
+
+    const preSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-pre-stab-slider]');
+    const preVal = this.popoverEl.querySelector<HTMLElement>('[data-pre-stab-val]');
+    preSlider?.addEventListener('input', () => {
+      const v = clampStrength(Number(preSlider.value));
+      this.stabilizer.setConfig({ preStrength: v });
+      saveStabilizerConfig(this.stabilizer.getConfig());
+      if (preVal) preVal.textContent = `${v}%`;
+      this.renderToolbar();
+    });
+
+    const postSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-post-stab-slider]');
+    const postVal = this.popoverEl.querySelector<HTMLElement>('[data-post-stab-val]');
+    postSlider?.addEventListener('input', () => {
+      const v = clampStrength(Number(postSlider.value));
+      this.stabilizer.setConfig({ postStrength: v });
+      saveStabilizerConfig(this.stabilizer.getConfig());
+      if (postVal) postVal.textContent = `${v}%`;
+      this.renderToolbar();
     });
   }
 
