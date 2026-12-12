@@ -30,6 +30,21 @@ export interface NotebookCover {
   /** 表紙ベースカラー（CSSカラー） */
   color: string;
   pattern: CoverPattern;
+  /** カスタム表紙画像（リサイズ圧縮済み Data URL、省略時はカラー×柄） */
+  imageDataUrl?: string;
+}
+
+/** フォルダ（無制限ネスト階層対応） */
+export interface Folder {
+  id: string;
+  name: string;
+  /** 親フォルダID（ルート直下は null） */
+  parentId: string | null;
+  /** フォルダアクセントカラー */
+  color: string;
+  order: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /** ページサイズプリセット（無限キャンバス時は 'infinite'） */
@@ -164,6 +179,10 @@ export interface Notebook {
   background: BackgroundSettings;
   /** 表紙デザイン設定（省略時は表紙なし扱い） */
   cover?: NotebookCover;
+  /** 所属フォルダID（未分類・ルート直下は null / undefined） */
+  folderId?: string | null;
+  /** お気に入りフラグ */
+  isFavorite?: boolean;
   pages: Page[];
   activePageId: string;
   createdAt: number;
@@ -177,6 +196,8 @@ export interface NotebookSummary {
   title: string;
   mode: NotebookMode;
   background: BackgroundSettings;
+  folderId?: string | null;
+  isFavorite?: boolean;
   pageCount: number;
   strokeCount: number;
   assetCount: number;
@@ -312,12 +333,33 @@ export function createDefaultCover(mode: NotebookMode): NotebookCover {
   };
 }
 
+/** 新規フォルダを生成する */
+export function createEmptyFolder(options: {
+  name: string;
+  parentId?: string | null;
+  color?: string;
+  order?: number;
+}): Folder {
+  const now = Date.now();
+  return {
+    id: generateId('fld'),
+    name: options.name.trim() || '新しいフォルダ',
+    parentId: options.parentId ?? null,
+    color: options.color ?? '#2563eb',
+    order: options.order ?? 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 /** 新規ノートを生成する */
 export function createEmptyNotebook(options?: {
   title?: string;
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
   cover?: NotebookCover;
+  folderId?: string | null;
+  isFavorite?: boolean;
   pageSizePreset?: PageSizePreset;
   pageOrientation?: PageOrientation;
 }): Notebook {
@@ -339,6 +381,8 @@ export function createEmptyNotebook(options?: {
       gridSize: options?.background?.gridSize ?? defaultBg.gridSize,
     },
     cover: options?.cover ?? createDefaultCover(mode),
+    folderId: options?.folderId ?? null,
+    isFavorite: options?.isFavorite ?? false,
     pages: [firstPage],
     activePageId: firstPage.id,
     createdAt: now,
@@ -360,6 +404,8 @@ export function toNotebookSummary(notebook: Notebook): NotebookSummary {
     title: notebook.title,
     mode: notebook.mode,
     background: notebook.background,
+    folderId: notebook.folderId ?? null,
+    isFavorite: Boolean(notebook.isFavorite),
     pageCount: notebook.pages.length,
     strokeCount,
     assetCount,

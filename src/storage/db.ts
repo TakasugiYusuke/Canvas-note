@@ -1,8 +1,10 @@
 import Dexie, { type EntityTable } from 'dexie';
 import {
+  createEmptyFolder,
   createEmptyNotebook,
   toNotebookSummary,
   type BackgroundSettings,
+  type Folder,
   type Notebook,
   type NotebookCover,
   type NotebookMode,
@@ -23,6 +25,7 @@ export interface AssetBlobRecord {
 class CanvasNoteDatabase extends Dexie {
   notebooks!: EntityTable<Notebook, 'id'>;
   assetBlobs!: EntityTable<AssetBlobRecord, 'key'>;
+  folders!: EntityTable<Folder, 'id'>;
 
   constructor() {
     super('CanvasNoteDB');
@@ -30,6 +33,21 @@ class CanvasNoteDatabase extends Dexie {
       notebooks: 'id, updatedAt, mode, title',
       assetBlobs: 'key, notebookId, createdAt',
     });
+    this.version(2)
+      .stores({
+        notebooks: 'id, updatedAt, mode, title, folderId, isFavorite',
+        assetBlobs: 'key, notebookId, createdAt',
+        folders: 'id, parentId, order, updatedAt, name',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('notebooks')
+          .toCollection()
+          .modify((nb: Notebook) => {
+            if (nb.folderId === undefined) nb.folderId = null;
+            if (nb.isFavorite === undefined) nb.isFavorite = false;
+          });
+      });
   }
 }
 
@@ -90,6 +108,8 @@ export async function createNotebook(options?: {
   mode?: NotebookMode;
   background?: Partial<BackgroundSettings>;
   cover?: NotebookCover;
+  folderId?: string | null;
+  isFavorite?: boolean;
   pageSizePreset?: PageSizePreset;
   pageOrientation?: PageOrientation;
 }): Promise<Notebook> {
@@ -113,6 +133,87 @@ export async function deleteNotebook(id: string): Promise<void> {
   await db.transaction('rw', db.notebooks, db.assetBlobs, async () => {
     await db.notebooks.delete(id);
     await db.assetBlobs.where('notebookId').equals(id).delete();
+  });
+}
+
+/** ノートのお気に入り状態をトグルする */
+export async function toggleNotebookFavorite(id: string): Promise<Notebook | null> {
+  const target = await db.notebooks.get(id);
+  if (!target) return null;
+  return saveNotebook({ ...target, isFavorite: !target.isFavorite });
+}
+
+/** ノートの所属フォルダを変更する */
+export async function moveNotebookToFolder(
+  id: string,
+  folderId: string | null,
+): Promise<Notebook | null> {
+  const target = await db.notebooks.get(id);
+  if (!target) return null;
+  return saveNotebook({ ...target, folderId });
+}
+
+/** ノートの表紙デザインを更新する */
+export async function updateNotebookCover(
+  id: string,
+  cover: NotebookCover,
+): Promise<Notebook | null> {
+  const target = await db.notebooks.get(id);
+  if (!target) return null;
+  return saveNotebook({ ...target, cover });
+}
+
+// ---- フォルダ管理（Task 8） ----
+
+/** 全フォルダ一覧を order / 名前順で取得する */
+export async function listAllFolders(): Promise<Folder[]> {
+  const folders = await db.folders.toArray();
+  return folders.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, 'ja'));
+}
+
+/** 新規フォルダを作成して保存する */
+export async function createFolder(options: {
+  name: string;
+  parentId?: string | null;
+  color?: string;
+}): Promise<Folder> {
+  const existing = await db.folders.toArray();
+  const folder = createEmptyFolder({
+    ...options,
+    order: existing.length,
+  });
+  await db.folders.put(folder);
+  return folder;
+}
+
+/** フォルダを更新保存する */
+export async function saveFolder(folder: Folder): Promise<Folder> {
+  const updated: Folder = {
+    ...folder,
+    updatedAt: Date.now(),
+  };
+  await db.folders.put(updated);
+  return updated;
+}
+
+/**
+ * フォルダを削除する（Task 8 決定 2: A）。
+ * 配下のノートおよび直下サブフォルダはルート（未分類: null）へ安全に移動し、ノート自体は削除しない。
+ */
+export async function deleteFolderMoveChildrenToRoot(folderId: string): Promise<void> {
+  const now = Date.now();
+  await db.transaction('rw', db.folders, db.notebooks, async () => {
+    const childFolders = await db.folders.where('parentId').equals(folderId).toArray();
+    for (const child of childFolders) {
+      await db.folders.put({ ...child, parentId: null, updatedAt: now });
+    }
+
+    const childNotebooks = await db.notebooks.where('folderId').equals(folderId).toArray();
+    for (const nb of childNotebooks) {
+      await db.notebooks.put({ ...nb, folderId: null, updatedAt: now });
+    }
+
+    await db.folders.delete(folderId);
   });
 }
 

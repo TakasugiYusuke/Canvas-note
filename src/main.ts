@@ -1,15 +1,23 @@
 import './style.css';
 import {
   createAutoSaver,
+  createFolder,
   createNotebook,
+  deleteFolderMoveChildrenToRoot,
   deleteNotebook,
   getNotebook,
+  listAllFolders,
   listAllNotebooks,
+  moveNotebookToFolder,
   requestPersistentStorage,
+  saveFolder,
   saveNotebook,
+  toggleNotebookFavorite,
+  updateNotebookCover,
 } from './storage/db';
 import type {
   BackgroundSettings,
+  Folder,
   Notebook,
   NotebookCover,
   NotebookMode,
@@ -22,7 +30,7 @@ import { HomeView } from './ui/home';
 /**
  * CanvasNote エントリポイント
  * ホーム画面（HomeView）と2枚Canvas描画画面（CanvasView）を切り替え、
- * IndexedDB への自動保存と永続ストレージ要求を管理する。
+ * IndexedDB への自動保存・フォルダ管理・永続ストレージ要求を管理する。
  */
 
 const root = document.getElementById('app');
@@ -57,11 +65,16 @@ function unmountCurrentView(): void {
   }
 }
 
+async function refreshHomeData(): Promise<void> {
+  const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
+  activeHomeView?.updateData(notebooks, folders);
+}
+
 async function openHome(): Promise<void> {
   await autoSaver.flush();
   unmountCurrentView();
 
-  const notebooks = await listAllNotebooks();
+  const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
   activeHomeView = new HomeView(
     root!,
     {
@@ -77,8 +90,27 @@ async function openHome(): Promise<void> {
       onDeleteNotebook: (id) => {
         void handleDeleteNotebook(id);
       },
+      onToggleFavorite: (id) => {
+        void handleToggleFavorite(id);
+      },
+      onMoveNotebook: (id, folderId) => {
+        void handleMoveNotebook(id, folderId);
+      },
+      onUpdateCover: (id, cover) => {
+        void handleUpdateCover(id, cover);
+      },
+      onCreateFolder: (options) => {
+        void handleCreateFolder(options);
+      },
+      onUpdateFolder: (folder) => {
+        void handleUpdateFolder(folder);
+      },
+      onDeleteFolder: (folderId) => {
+        void handleDeleteFolder(folderId);
+      },
     },
     notebooks,
+    folders,
   );
 }
 
@@ -110,6 +142,7 @@ async function handleCreateNotebook(options: {
   mode: NotebookMode;
   background: BackgroundSettings;
   cover: NotebookCover;
+  folderId: string | null;
   pageSizePreset?: PageSizePreset;
   pageOrientation?: PageOrientation;
 }): Promise<void> {
@@ -121,14 +154,46 @@ async function handleRenameNotebook(id: string, nextTitle: string): Promise<void
   const target = await getNotebook(id);
   if (!target) return;
   await saveNotebook({ ...target, title: nextTitle });
-  const notebooks = await listAllNotebooks();
-  activeHomeView?.updateNotebooks(notebooks);
+  await refreshHomeData();
 }
 
 async function handleDeleteNotebook(id: string): Promise<void> {
   await deleteNotebook(id);
-  const notebooks = await listAllNotebooks();
-  activeHomeView?.updateNotebooks(notebooks);
+  await refreshHomeData();
+}
+
+async function handleToggleFavorite(id: string): Promise<void> {
+  await toggleNotebookFavorite(id);
+  await refreshHomeData();
+}
+
+async function handleMoveNotebook(id: string, folderId: string | null): Promise<void> {
+  await moveNotebookToFolder(id, folderId);
+  await refreshHomeData();
+}
+
+async function handleUpdateCover(id: string, cover: NotebookCover): Promise<void> {
+  await updateNotebookCover(id, cover);
+  await refreshHomeData();
+}
+
+async function handleCreateFolder(options: {
+  name: string;
+  parentId: string | null;
+  color: string;
+}): Promise<void> {
+  await createFolder(options);
+  await refreshHomeData();
+}
+
+async function handleUpdateFolder(folder: Folder): Promise<void> {
+  await saveFolder(folder);
+  await refreshHomeData();
+}
+
+async function handleDeleteFolder(folderId: string): Promise<void> {
+  await deleteFolderMoveChildrenToRoot(folderId);
+  await refreshHomeData();
 }
 
 async function bootstrap(): Promise<void> {

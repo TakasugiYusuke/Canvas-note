@@ -47,6 +47,7 @@ import {
   type PageSizePreset,
   type Stroke,
 } from '../types/note';
+import { COVER_COLORS, COVER_PATTERNS } from './coverDesign';
 import { PagesModal } from './pagesModal';
 import { applyThemeVars, getThemeTokens, resolveInkColor } from './theme';
 
@@ -81,22 +82,6 @@ const STABILIZER_PRESETS = [
   { label: '強', value: 70, desc: 'きれいな曲線向け' },
   { label: '最強', value: 90, desc: '定規・図解向け' },
 ] as const;
-
-const COVER_COLORS = [
-  { label: 'ネイビー', value: '#1e293b' },
-  { label: 'ブルー', value: '#1d4ed8' },
-  { label: 'ティール', value: '#0f766e' },
-  { label: 'アンバー', value: '#b45309' },
-  { label: 'ローズ', value: '#9f1239' },
-  { label: 'ストーン', value: '#57534e' },
-] as const;
-
-const COVER_PATTERNS: { id: CoverPattern; label: string }[] = [
-  { id: 'band', label: '帯' },
-  { id: 'solid', label: '無地' },
-  { id: 'grid', label: '方眼' },
-  { id: 'minimal', label: '枠' },
-];
 
 const THEME_OPTIONS: { id: BackgroundTheme; label: string }[] = [
   { id: 'white', label: '白' },
