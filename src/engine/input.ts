@@ -42,6 +42,12 @@ interface TrackedPointer {
   pointerType: string;
 }
 
+export interface RawPointerSampleLike {
+  clientX: number;
+  clientY: number;
+  timeStamp: number;
+}
+
 /**
  * iPadOS Safari で明らかに手のひら（Palm）と判定する接触サイズ閾値（px）。
  * 注意: iPadOS Safari の通常指タッチは width/height が 40〜60px になるため、
@@ -54,6 +60,10 @@ const PEN_PALM_COOLDOWN_MS = 450;
 const PAN_START_DEADZONE_PX = 6;
 /** 2本指回転の誤爆防止デッドゾーン（ラジアン: 約10°） */
 const ROTATION_UNLOCK_RAD = (10 * Math.PI) / 180;
+/** coalesced バッチ内で逆行/スパイクと判定する最小変位（画面 px） */
+const COALESCED_SPIKE_MIN_DIST_PX = 4.0;
+/** Apple Pencil 240Hz 相当の名目ステップ（ms） */
+const NOMINAL_PEN_STEP_MS = 1000 / 240;
 
 /** ライブ描画先端用の最新 OS 予測点列（Safari 18.2+ / HTTPS、履歴には絶対保存しない） */
 let latestPredictedPoints: StrokePoint[] = [];
@@ -67,10 +77,133 @@ export function clearLatestPredictedPoints(): void {
 }
 
 /**
+ * iPadOS Safari の `getCoalescedEvents()` で報告されている
+ * 1) タイムスタンプ順序逆転
+ * 2) 前フレームより古いバッチ混入
+ * 3) 1サンプルだけの逆行スワップ / 飛び出しスパイク
+ * を除去しつつ、本物の鋭角折り返し（「く」「え」「レ」等）は100%保護する純粋関数。
+ */
+export function sanitizeCoalescedSamples<T extends RawPointerSampleLike>(
+  rawSamples: readonly T[],
+  fallbackEvent: T,
+  lastRawEventTimeStamp: number,
+  prevAcceptedScreenPoints: readonly Point2D[],
+  enableSpikeFilter: boolean,
+): { samples: T[]; maxTimeStamp: number } {
+  const candidates = rawSamples.length > 0 ? Array.from(rawSamples) : [fallbackEvent];
+
+  // 1. タイムスタンプが逆転している場合のみ安定ソート
+  let needsSort = false;
+  for (let i = 1; i < candidates.length; i++) {
+    const prevTs = candidates[i - 1].timeStamp;
+    const currTs = candidates[i].timeStamp;
+    if (prevTs > 0 && currTs > 0 && currTs < prevTs) {
+      needsSort = true;
+      break;
+    }
+  }
+  if (needsSort) {
+    candidates.sort((a, b) => a.timeStamp - b.timeStamp);
+  }
+
+  // 2. 前回受理済みの生タイムスタンプより明らかに古いサンプルを棄却
+  let filtered: T[] = [];
+  if (lastRawEventTimeStamp > 0) {
+    for (let i = 0; i < candidates.length; i++) {
+      const ev = candidates[i];
+      if (ev.timeStamp > 0 && ev.timeStamp < lastRawEventTimeStamp - 0.5) {
+        continue;
+      }
+      filtered.push(ev);
+    }
+  } else {
+    filtered = candidates;
+  }
+
+  if (filtered.length === 0) {
+    filtered = [fallbackEvent];
+  }
+
+  let maxTimeStamp = lastRawEventTimeStamp;
+  for (let i = 0; i < filtered.length; i++) {
+    const ts = filtered[i].timeStamp;
+    if (ts > maxTimeStamp) {
+      maxTimeStamp = ts;
+    }
+  }
+
+  // 3. ペン入力の複数サンプルバッチに対してのみ、4点構造（prevPrev -> prev -> curr -> next）で
+  //    「順序入れ替わり（連続2反転）」または「1点飛び出し即復帰スパイク」を除去する。
+  //    本物の鋭角折り返し（ヘアピン）は反転が1回のみで prevPrev->prev と prev->next が同方向にならないため安全に通過する。
+  if (!enableSpikeFilter || filtered.length < 2) {
+    return { samples: filtered, maxTimeStamp };
+  }
+
+  const hist: Point2D[] = prevAcceptedScreenPoints.map((p) => ({ x: p.x, y: p.y }));
+  const cleaned: T[] = [];
+
+  for (let i = 0; i < filtered.length; i++) {
+    const ev = filtered[i];
+    const curr: Point2D = { x: ev.clientX, y: ev.clientY };
+
+    if (hist.length >= 2 && i + 1 < filtered.length) {
+      const prevPrev = hist[hist.length - 2];
+      const prev = hist[hist.length - 1];
+      const nextEv = filtered[i + 1];
+      const next: Point2D = { x: nextEv.clientX, y: nextEv.clientY };
+
+      const vx0 = prev.x - prevPrev.x;
+      const vy0 = prev.y - prevPrev.y;
+      const len0 = Math.hypot(vx0, vy0);
+
+      const vx1 = curr.x - prev.x;
+      const vy1 = curr.y - prev.y;
+      const len1 = Math.hypot(vx1, vy1);
+
+      const vx2 = next.x - curr.x;
+      const vy2 = next.y - curr.y;
+      const len2 = Math.hypot(vx2, vy2);
+
+      const vxd = next.x - prev.x;
+      const vyd = next.y - prev.y;
+      const lend = Math.hypot(vxd, vyd);
+
+      if (len0 > 0.5 && len1 > COALESCED_SPIKE_MIN_DIST_PX && len2 > 0.5 && lend > 0.5) {
+        const dot01 = (vx0 * vx1 + vy0 * vy1) / (len0 * len1);
+        const dot12 = (vx1 * vx2 + vy1 * vy2) / (len1 * len2);
+        const dot0d = (vx0 * vxd + vy0 * vyd) / (len0 * lend);
+
+        const isRetrogradeSwap = dot01 < -0.75 && dot12 < -0.75 && dot0d > 0.5;
+        const isOutlierSpike = dot12 < -0.75 && lend < len1 * 0.55 && dot0d > 0.5;
+
+        if (isRetrogradeSwap || isOutlierSpike) {
+          continue;
+        }
+      }
+    }
+
+    cleaned.push(ev);
+    const lastHist = hist[hist.length - 1];
+    if (!lastHist || Math.hypot(curr.x - lastHist.x, curr.y - lastHist.y) > 0.01) {
+      hist.push(curr);
+      if (hist.length > 4) {
+        hist.shift();
+      }
+    }
+  }
+
+  return {
+    samples: cleaned.length > 0 ? cleaned : [filtered[filtered.length - 1]],
+    maxTimeStamp,
+  };
+}
+
+/**
  * iPad / タッチ / スタイラス / PC すべてで快適に動くキャンバス入力コントローラ。
  * - iPad Safari で指パン・2本指ピンチ＆回転が奪われないよう touchstart/touchmove を保護
  * - 2本指から1本離した際も残りの指でシームレスにパン継続
  * - スタイラス描画中のみタッチを無視する確実なパームリジェクション
+ * - iPad Safari 超速連続筆記向けの coalesced ガード＋orphan-pointermove 救済＋重なり画確定
  */
 export class CanvasInputController {
   private readonly element: HTMLElement;
@@ -82,8 +215,14 @@ export class CanvasInputController {
 
   private drawingPointerId: number | null = null;
   private activePenPointerId: number | null = null;
+  /** 直前に終了/キャンセルしたペン pointerId（終了直後の残留 pointermove で誤復活しないため） */
+  private lastEndedPenPointerId: number | null = null;
   /** ストローク中の前回サンプル時刻（Safari の同一 coalesced タイムスタンプ補間用） */
   private lastStrokeSampleTime = 0;
+  /** 前回受理した生イベントの timeStamp（古い coalesced バッチ棄却用） */
+  private lastRawEventTimeStamp = 0;
+  /** 直近2点の受理済み画面座標（coalesced 逆行スパイク検知用） */
+  private lastAcceptedScreenPoints: Point2D[] = [];
   /** 最後に Apple Pencil の接地・ホバー・離脱を検知した時刻（パームクールダウン用） */
   private lastPenActivityTime = 0;
   /** パーム判定またはメニュー閉じで無視中の pointerId 集合 */
@@ -256,6 +395,23 @@ export class CanvasInputController {
     };
   }
 
+  private resetStrokeTracking(): void {
+    this.lastStrokeSampleTime = 0;
+    this.lastRawEventTimeStamp = 0;
+    this.lastAcceptedScreenPoints = [];
+  }
+
+  private recordAcceptedScreenPoint(clientX: number, clientY: number): void {
+    const last = this.lastAcceptedScreenPoints[this.lastAcceptedScreenPoints.length - 1];
+    if (last && Math.hypot(clientX - last.x, clientY - last.y) <= 0.01) {
+      return;
+    }
+    this.lastAcceptedScreenPoints.push({ x: clientX, y: clientY });
+    if (this.lastAcceptedScreenPoints.length > 2) {
+      this.lastAcceptedScreenPoints.shift();
+    }
+  }
+
   private toStrokePointWithContext(
     e: PointerEvent,
     rect: DOMRect,
@@ -287,6 +443,73 @@ export class CanvasInputController {
     return this.toStrokePointWithContext(e, rect, camera);
   }
 
+  private buildMonotonicStrokePoints(
+    mainEvent: PointerEvent,
+    events: readonly PointerEvent[],
+    rect: DOMRect,
+    camera: CameraState,
+  ): StrokePoint[] {
+    const count = events.length;
+    const frameEndTs = mainEvent.timeStamp > 0 ? mainEvent.timeStamp : performance.now();
+    const prevTs =
+      this.lastStrokeSampleTime > 0 ? this.lastStrokeSampleTime : frameEndTs - NOMINAL_PEN_STEP_MS;
+
+    const points: StrokePoint[] = new Array(count);
+    let runningTs = prevTs;
+
+    for (let i = 0; i < count; i++) {
+      const ev = events[i];
+      const evTs = ev.timeStamp > 0 ? ev.timeStamp : 0;
+      let ts: number;
+      if (evTs > runningTs + 0.25) {
+        ts = evTs;
+      } else if (frameEndTs > prevTs + 0.5) {
+        // 同一タイムスタンプの coalesced バッチを前フレーム〜現フレーム間で均等配分
+        ts = prevTs + ((frameEndTs - prevTs) * (i + 1)) / count;
+      } else {
+        ts = runningTs + NOMINAL_PEN_STEP_MS;
+      }
+      runningTs = ts;
+      this.recordAcceptedScreenPoint(ev.clientX, ev.clientY);
+      points[i] = this.toStrokePointWithContext(ev, rect, camera, ts);
+    }
+
+    this.lastStrokeSampleTime = runningTs;
+    return points;
+  }
+
+  private updatePredictedPoints(
+    e: PointerEvent,
+    realPoints: readonly StrokePoint[],
+    rect: DOMRect,
+    camera: CameraState,
+  ): void {
+    if (typeof e.getPredictedEvents !== 'function') {
+      latestPredictedPoints = [];
+      return;
+    }
+    const predictedRaw = e.getPredictedEvents();
+    if (predictedRaw.length === 0) {
+      latestPredictedPoints = [];
+      return;
+    }
+    const lastReal = realPoints[realPoints.length - 1];
+    const baseTs = this.lastStrokeSampleTime;
+    const nextPred: StrokePoint[] = new Array(predictedRaw.length);
+    for (let j = 0; j < predictedRaw.length; j++) {
+      const pev = predictedRaw[j];
+      const predPt = this.toStrokePointWithContext(
+        pev,
+        rect,
+        camera,
+        baseTs + NOMINAL_PEN_STEP_MS * (j + 1),
+      );
+      predPt.pressure = lastReal ? lastReal.pressure : predPt.pressure;
+      nextPred[j] = predPt;
+    }
+    latestPredictedPoints = nextPred;
+  }
+
   private isPalmTouch(e: PointerEvent): boolean {
     if (e.pointerType !== 'touch') return false;
     if (e.width > PALM_CONTACT_THRESHOLD_PX || e.height > PALM_CONTACT_THRESHOLD_PX) {
@@ -309,7 +532,7 @@ export class CanvasInputController {
 
     // 1. パームリジェクション:
     //    - Apple Pencil 接地中 / 近接ホバー直後 / ペン離脱後 450ms 以内のタッチを無視
-    //    - 接触面積が手のひらサイズ（>38px）のタッチを無視
+    //    - 接触面積が手のひらサイズ（>85px）のタッチを無視
     if (e.pointerType === 'touch') {
       if (this.isInPenPalmCooldown() || this.isPalmTouch(e)) {
         this.ignoredPointerIds.add(e.pointerId);
@@ -320,6 +543,7 @@ export class CanvasInputController {
     // 2. スタイラス入力（Apple Pencil等）
     if (e.pointerType === 'pen') {
       this.activePenPointerId = e.pointerId;
+      this.lastEndedPenPointerId = null;
       this.lastPenActivityTime = Date.now();
       // 進行中のタッチ操作（手のひらの誤パン等）を即座にキャンセルしてペンを最優先
       this.touchPointers.clear();
@@ -333,8 +557,11 @@ export class CanvasInputController {
         this.panningPointerId = null;
       }
       if (this.drawingPointerId !== null && this.drawingPointerId !== e.pointerId) {
-        this.callbacks.onStrokeCancel();
+        // 高速連打で前画の pointerup が遅延・欠落しても、書いたばかりの画を破棄せず確定させる
+        latestPredictedPoints = [];
         this.drawingPointerId = null;
+        this.resetStrokeTracking();
+        this.callbacks.onStrokeEnd();
       }
       this.startDrawing(e);
       return;
@@ -380,6 +607,7 @@ export class CanvasInputController {
         if (this.drawingPointerId !== null) {
           this.callbacks.onStrokeCancel();
           this.drawingPointerId = null;
+          this.resetStrokeTracking();
         }
         this.panningPointerId = null;
         this.beginPinch();
@@ -429,7 +657,7 @@ export class CanvasInputController {
       }
     }
 
-    // 1本指 / マウス パン中（タッチ時はマイクロデッドゾーン8pxで手のひら誤接触による画面揺れを防止）
+    // 1本指 / マウス パン中（タッチ時はマイクロデッドゾーンで手のひら誤接触による画面揺れを防止）
     if (this.panningPointerId === e.pointerId) {
       const local = this.getLocalPoint(e.clientX, e.clientY);
       if (!this.panMovedBeyondDeadzone) {
@@ -454,63 +682,79 @@ export class CanvasInputController {
       return;
     }
 
-    // 描画中（getCoalescedEvents で高頻度サンプリングを取得しつつ、Safari の同一 timestamp を単調補間）
-    if (this.drawingPointerId === e.pointerId) {
-      const coalesced =
+    // 孤立ペン移動救済（orphan-pointermove）:
+    // iPadOS Safari で高速連続筆記すると、次画の pointerdown が欠落して
+    // 接地状態の pointermove（buttons & 1 または pressure > 0.01）だけ届くケースがある。
+    // ホバー（buttons === 0 かつ pressure === 0）や直前に終了した同一 pointerId は除外する。
+    if (
+      this.drawingPointerId === null &&
+      e.pointerType === 'pen' &&
+      !this.panMode &&
+      this.panningPointerId === null &&
+      !this.isPinching &&
+      e.pointerId !== this.lastEndedPenPointerId &&
+      ((e.buttons & 1) !== 0 || e.pressure > 0.01)
+    ) {
+      if (this.callbacks.onBeforeCanvasPointerDown?.()) {
+        this.ignoredPointerIds.add(e.pointerId);
+        return;
+      }
+
+      this.activePenPointerId = e.pointerId;
+      this.lastEndedPenPointerId = null;
+      this.touchPointers.clear();
+      this.isPinching = false;
+
+      const rawCoalesced =
         typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-      const events = coalesced.length > 0 ? coalesced : [e];
+      const sanitized = sanitizeCoalescedSamples(rawCoalesced, e, 0, [], true);
+      const rescuedEvents = sanitized.samples;
+
       const rect = this.element.getBoundingClientRect();
       const camera = this.callbacks.getCamera();
-      const count = events.length;
-      const frameEndTs = e.timeStamp > 0 ? e.timeStamp : performance.now();
-      const prevTs = this.lastStrokeSampleTime > 0 ? this.lastStrokeSampleTime : frameEndTs - 4.17;
-      const nominalStep = 1000 / 240; // Apple Pencil 240Hz 相当 (~4.17ms)
+      const firstEv = rescuedEvents[0];
 
-      const points: StrokePoint[] = new Array(count);
-      let runningTs = prevTs;
-
-      for (let i = 0; i < count; i++) {
-        const ev = events[i];
-        const evTs = ev.timeStamp > 0 ? ev.timeStamp : 0;
-        let ts: number;
-        if (evTs > runningTs + 0.25) {
-          ts = evTs;
-        } else if (frameEndTs > prevTs + 0.5) {
-          // 同一タイムスタンプの coalesced バッチを前フレーム〜現フレーム間で均等配分
-          ts = prevTs + ((frameEndTs - prevTs) * (i + 1)) / count;
-        } else {
-          ts = runningTs + nominalStep;
-        }
-        runningTs = ts;
-        points[i] = this.toStrokePointWithContext(ev, rect, camera, ts);
+      this.drawingPointerId = e.pointerId;
+      latestPredictedPoints = [];
+      this.resetStrokeTracking();
+      try {
+        this.element.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
       }
 
-      this.lastStrokeSampleTime = runningTs;
+      const firstPt = this.toStrokePointWithContext(firstEv, rect, camera);
+      this.lastStrokeSampleTime = firstPt.timestamp;
+      this.lastRawEventTimeStamp = sanitized.maxTimeStamp;
+      this.recordAcceptedScreenPoint(firstEv.clientX, firstEv.clientY);
+      this.callbacks.onStrokeStart(firstPt, e.pointerType);
 
-      if (typeof e.getPredictedEvents === 'function') {
-        const predictedRaw = e.getPredictedEvents();
-        if (predictedRaw.length > 0) {
-          const lastReal = points[points.length - 1];
-          const nextPred: StrokePoint[] = new Array(predictedRaw.length);
-          for (let j = 0; j < predictedRaw.length; j++) {
-            const pev = predictedRaw[j];
-            const predPt = this.toStrokePointWithContext(
-              pev,
-              rect,
-              camera,
-              runningTs + nominalStep * (j + 1),
-            );
-            predPt.pressure = lastReal ? lastReal.pressure : predPt.pressure;
-            nextPred[j] = predPt;
-          }
-          latestPredictedPoints = nextPred;
-        } else {
-          latestPredictedPoints = [];
-        }
-      } else {
-        latestPredictedPoints = [];
+      if (rescuedEvents.length > 1) {
+        const restEvents = rescuedEvents.slice(1);
+        const restPoints = this.buildMonotonicStrokePoints(e, restEvents, rect, camera);
+        this.updatePredictedPoints(e, restPoints, rect, camera);
+        this.callbacks.onStrokeMove(restPoints);
       }
+      return;
+    }
 
+    // 描画中（getCoalescedEvents の順序逆転・古いバッチ・逆行スパイクを除去し、単調タイムスタンプで送出）
+    if (this.drawingPointerId === e.pointerId) {
+      const rawCoalesced =
+        typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      const sanitized = sanitizeCoalescedSamples(
+        rawCoalesced,
+        e,
+        this.lastRawEventTimeStamp,
+        this.lastAcceptedScreenPoints,
+        e.pointerType === 'pen',
+      );
+      this.lastRawEventTimeStamp = sanitized.maxTimeStamp;
+
+      const rect = this.element.getBoundingClientRect();
+      const camera = this.callbacks.getCamera();
+      const points = this.buildMonotonicStrokePoints(e, sanitized.samples, rect, camera);
+      this.updatePredictedPoints(e, points, rect, camera);
       this.callbacks.onStrokeMove(points);
     }
   };
@@ -592,6 +836,9 @@ export class CanvasInputController {
 
     if (this.drawingPointerId === e.pointerId) {
       this.drawingPointerId = null;
+      if (e.pointerType === 'pen') {
+        this.lastEndedPenPointerId = e.pointerId;
+      }
       latestPredictedPoints = [];
       if (cancelled) {
         this.callbacks.onStrokeCancel();
@@ -610,7 +857,7 @@ export class CanvasInputController {
         );
         this.callbacks.onStrokeEnd(finalPt);
       }
-      this.lastStrokeSampleTime = 0;
+      this.resetStrokeTracking();
     }
   }
 
@@ -655,6 +902,7 @@ export class CanvasInputController {
   private startDrawing(e: PointerEvent): void {
     this.drawingPointerId = e.pointerId;
     latestPredictedPoints = [];
+    this.resetStrokeTracking();
     try {
       this.element.setPointerCapture(e.pointerId);
     } catch {
@@ -662,6 +910,8 @@ export class CanvasInputController {
     }
     const firstPt = this.toStrokePoint(e);
     this.lastStrokeSampleTime = firstPt.timestamp;
+    this.lastRawEventTimeStamp = e.timeStamp > 0 ? e.timeStamp : 0;
+    this.recordAcceptedScreenPoint(e.clientX, e.clientY);
     this.callbacks.onStrokeStart(firstPt, e.pointerType);
   }
 

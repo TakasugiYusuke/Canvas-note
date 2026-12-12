@@ -25,10 +25,13 @@ export interface LiveOverlay {
   selectionBounds?: BBox | null;
 }
 
+/** 1フレーム内に連続確定した画を差分追記で処理する上限本数（大量ペースト時はカリング付き全描画へ委ねる） */
+const MAX_INCREMENTAL_APPEND_BATCH = 16;
+
 /**
  * 2枚Canvas分離型描画エンジン（回転・パン・ズーム完全対応）
  * - staticCanvas: 背景パターン・配置アセット・確定済みストローク（BBoxカリング付き）
- * - liveCanvas: 現在描画中の1ストロークのみを高頻度更新
+ * - liveCanvas: 現在描画中の1ストロークのみを高頻度更新（desynchronized 低遅延ヒント付き）
  */
 export class CanvasRenderer {
   private readonly staticCanvas: HTMLCanvasElement;
@@ -48,7 +51,7 @@ export class CanvasRenderer {
   private pendingBackground: BackgroundSettings | null = null;
   private pendingCamera: CameraState | null = null;
   private lastStaticCamera: CameraState | null = null;
-  // 1画追加時の自動差分追記判定用スナップショット
+  // 連続画追加時の自動差分追記判定用スナップショット
   private lastStaticPageId: string | null = null;
   private lastStaticBgKey: string | null = null;
   private lastStaticStrokeCount = 0;
@@ -65,7 +68,9 @@ export class CanvasRenderer {
     this.liveCanvas = liveCanvas;
 
     const sCtx = staticCanvas.getContext('2d', { alpha: false });
-    const lCtx = liveCanvas.getContext('2d', { alpha: true });
+    const lCtx =
+      liveCanvas.getContext('2d', { alpha: true, desynchronized: true }) ??
+      liveCanvas.getContext('2d', { alpha: true });
     if (!sCtx || !lCtx) {
       throw new Error('Failed to initialize 2D canvas contexts');
     }
@@ -264,8 +269,9 @@ export class CanvasRenderer {
   }
 
   /**
-   * 前回描画状態から末尾に1ストロークだけ追加された場合は、
-   * 背景・過去ストロークの全再描画をスキップして新規1本のみ staticCanvas へ直接追記する。
+   * 前回描画状態から末尾に1〜複数ストロークが追加された場合は、
+   * 背景・過去ストロークの全再描画をスキップして新規追加分のみ staticCanvas へ直接追記する。
+   * 超速で点画や短い画を1フレーム内に2画以上連続確定しても全画面再描画に落ちない。
    */
   private tryIncrementalStrokeAppend(
     page: Page,
@@ -274,7 +280,9 @@ export class CanvasRenderer {
   ): boolean {
     if (!this.lastStaticCamera || this.lastStaticPageId !== page.id) return false;
     if (this.lastStaticAssetCount !== page.assets.length) return false;
-    if (page.strokes.length !== this.lastStaticStrokeCount + 1) return false;
+
+    const addedCount = page.strokes.length - this.lastStaticStrokeCount;
+    if (addedCount <= 0 || addedCount > MAX_INCREMENTAL_APPEND_BATCH) return false;
 
     if (this.lastStaticStrokeCount > 0) {
       const prevTail = page.strokes[this.lastStaticStrokeCount - 1];
@@ -292,9 +300,6 @@ export class CanvasRenderer {
       Math.abs((base.rotation ?? 0) - (camera.rotation ?? 0)) < 1e-4;
     if (!sameCamera) return false;
 
-    const newStroke = page.strokes[page.strokes.length - 1];
-    if (!newStroke) return false;
-
     const effectiveBackground = resolvePageBackground(background, page);
     const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
     const ctx = this.staticCtx;
@@ -307,12 +312,17 @@ export class CanvasRenderer {
       ctx.rect(0, 0, page.width, page.height);
       ctx.clip();
     }
-    drawStroke(ctx, newStroke, effectiveBackground.theme, { isLive: false });
+    for (let i = this.lastStaticStrokeCount; i < page.strokes.length; i++) {
+      const newStroke = page.strokes[i];
+      if (newStroke) {
+        drawStroke(ctx, newStroke, effectiveBackground.theme, { isLive: false });
+      }
+    }
     ctx.restore();
 
     this.lastStats = {
       totalStrokes: page.strokes.length,
-      renderedStrokes: this.lastStats.renderedStrokes + 1,
+      renderedStrokes: this.lastStats.renderedStrokes + addedCount,
       culledStrokes: this.lastStats.culledStrokes,
     };
     return true;
