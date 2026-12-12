@@ -2,10 +2,81 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN',
+    'Yu Gothic UI', 'Segoe UI', sans-serif;
+  --home-bg: #f6f7f9;
+  --home-surface: #ffffff;
+  --home-border: rgba(15, 23, 42, 0.09);
+  --home-text: #0f172a;
+  --home-text-muted: #5b677a;
+  --home-accent: #2563eb;
+  --home-accent-hover: #1d4ed8;
+}
+
 html,
 body,
 #app {
   height: 100%;
   margin: 0;
+  font-family: var(--font-sans);
+  background-color: var(--home-bg);
+  color: var(--home-text);
   overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* キャンバス画面・ツールバーでの誤ズーム・選択を抑止 */
+.no-touch-zoom {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* トランジションは明示プロパティのみ */
+.cn-btn {
+  transition-property: background-color, border-color, color, transform, opacity, box-shadow;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cn-card {
+  transition-property: transform, box-shadow, border-color;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cn-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -10px rgba(15, 23, 42, 0.14);
+}
+
+.cn-popover {
+  animation: cnPopoverIn 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes cnPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cn-btn,
+  .cn-card,
+  .cn-popover {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
 }

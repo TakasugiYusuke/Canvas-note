@@ -92,11 +92,13 @@ export interface BackgroundSettings {
   gridSize: number;
 }
 
-/** カメラ位置・ズーム状態 */
+/** カメラ位置・ズーム・回転状態 */
 export interface CameraState {
   x: number;
   y: number;
   zoom: number;
+  /** キャンバス回転角（ラジアン、省略時は 0） */
+  rotation?: number;
 }
 
 /** ページ（無限キャンバス時は1ページ、ページ型ノート時は複数ページ） */

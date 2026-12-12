@@ -1,0 +1,1161 @@
+import { createCenteredCamera, resetRotationAtCenter } from '../engine/camera';
+import { CanvasInputController } from '../engine/input';
+import { CanvasRenderer } from '../engine/renderer';
+import { getPenDefinition, PEN_LIST } from '../pens/registry';
+import { clampStrength, StrokeStabilizer } from '../pens/stabilizer';
+import {
+  computeStrokeBBox,
+  generateId,
+  type BackgroundPattern,
+  type BackgroundTheme,
+  type BuiltinPenId,
+  type CameraState,
+  type Notebook,
+  type Page,
+  type Stroke,
+} from '../types/note';
+import { applyThemeVars, getThemeTokens, resolveInkColor } from './theme';
+
+export interface CanvasViewCallbacks {
+  onBackHome: () => void;
+  onNotebookChange: (updated: Notebook) => void;
+}
+
+export type DockEdge = 'top' | 'bottom' | 'left' | 'right';
+type PopoverKind = 'none' | 'pen' | 'bg';
+
+const STORAGE_DOCK_KEY = 'canvasnote:toolbarDock';
+const STORAGE_STABILIZER_KEY = 'canvasnote:stabilizerStrength';
+
+const PEN_COLORS = [
+  { id: 'black', label: '黒', value: '#111827' },
+  { id: 'red', label: '赤', value: '#ef4444' },
+  { id: 'blue', label: '青', value: '#2563eb' },
+  { id: 'green', label: '緑', value: '#16a34a' },
+  { id: 'orange', label: 'オレンジ', value: '#f97316' },
+] as const;
+
+const THEME_OPTIONS: { id: BackgroundTheme; label: string }[] = [
+  { id: 'white', label: '白' },
+  { id: 'cream', label: 'クリーム' },
+  { id: 'dark', label: 'ダーク' },
+];
+
+const PATTERN_OPTIONS: { id: BackgroundPattern; label: string }[] = [
+  { id: 'blank', label: '無地' },
+  { id: 'grid', label: '方眼' },
+  { id: 'dot', label: 'ドット' },
+  { id: 'ruled', label: '罫線' },
+];
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function loadSavedDock(): DockEdge {
+  try {
+    const raw = localStorage.getItem(STORAGE_DOCK_KEY);
+    if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') {
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  return 'top';
+}
+
+function loadSavedStabilizer(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_STABILIZER_KEY);
+    if (raw !== null) {
+      return clampStrength(Number(raw));
+    }
+  } catch {
+    // ignore
+  }
+  return 50;
+}
+
+/**
+ * キャンバス画面UIシェル
+ * - 4辺可動ツールバー（上・下・左・右ドラッグドック、縦横レイアウト自動切替）
+ * - ツールバーからワンタップで開けるペン＆手ブレ補正ポップオーバー（0%〜90%）
+ * - 描画ロジックは持たず、CanvasRenderer / CanvasInputController / StrokeStabilizer へ橋渡し
+ */
+export class CanvasView {
+  private readonly container: HTMLElement;
+  private readonly callbacks: CanvasViewCallbacks;
+
+  private notebook: Notebook;
+  private camera: CameraState;
+  private activeStroke: Stroke | null = null;
+
+  private penId: BuiltinPenId = 'millipen';
+  private penColor: string = PEN_COLORS[0].value;
+  private penWidth = 3;
+  private penOpacity = 1;
+  private readonly stabilizer: StrokeStabilizer;
+
+  /** スタイラス専用モード（初期ON：ペンで描画、指でパン＆ピンチ） */
+  private stylusOnly = true;
+  /** 手のひら（移動）ツールモード */
+  private panMode = false;
+  /** 4辺ドック位置 */
+  private dockEdge: DockEdge = loadSavedDock();
+  /** 開いているポップオーバー */
+  private activePopover: PopoverKind = 'none';
+  private saveStatus: 'idle' | 'saving' | 'saved' | 'error' = 'saved';
+
+  // ツールバードラッグ状態
+  private draggingToolbarPointerId: number | null = null;
+  private previewDockEdge: DockEdge | null = null;
+
+  private rootEl!: HTMLElement;
+  private stageEl!: HTMLElement;
+  private staticCanvas!: HTMLCanvasElement;
+  private liveCanvas!: HTMLCanvasElement;
+  private toolbarEl!: HTMLElement;
+  private popoverEl!: HTMLElement;
+  private dockGuideEl!: HTMLElement;
+  private zoomLabelEl: HTMLElement | null = null;
+  private rotationBtnEl: HTMLButtonElement | null = null;
+  private saveLabelEl: HTMLElement | null = null;
+
+  private renderer!: CanvasRenderer;
+  private input!: CanvasInputController;
+  private resizeObserver: ResizeObserver | null = null;
+
+  constructor(container: HTMLElement, notebook: Notebook, callbacks: CanvasViewCallbacks) {
+    this.container = container;
+    this.notebook = notebook;
+    this.callbacks = callbacks;
+    this.camera = { ...this.getActivePage().camera };
+    this.stabilizer = new StrokeStabilizer(loadSavedStabilizer());
+
+    this.mountDom();
+    this.initEngine();
+    window.addEventListener('keydown', this.handleGlobalKeyDown);
+  }
+
+  public setSaveStatus(status: 'idle' | 'saving' | 'saved' | 'error'): void {
+    this.saveStatus = status;
+    this.updateSaveLabel();
+  }
+
+  public destroy(): void {
+    window.removeEventListener('keydown', this.handleGlobalKeyDown);
+    window.removeEventListener('pointermove', this.handleToolbarDragMove);
+    window.removeEventListener('pointerup', this.handleToolbarDragEnd);
+    window.removeEventListener('pointercancel', this.handleToolbarDragEnd);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.input?.destroy();
+    this.renderer?.destroy();
+    this.container.innerHTML = '';
+  }
+
+  private getActivePage(): Page {
+    return (
+      this.notebook.pages.find((p) => p.id === this.notebook.activePageId) ??
+      this.notebook.pages[0]
+    );
+  }
+
+  private isVerticalDock(): boolean {
+    return this.dockEdge === 'left' || this.dockEdge === 'right';
+  }
+
+  private mountDom(): void {
+    this.container.innerHTML = `
+      <div class="relative w-full h-full overflow-hidden no-touch-zoom" data-canvas-root style="background-color: var(--cn-canvas-bg); color: var(--cn-text);">
+        <!-- 2枚重ね Canvas ステージ -->
+        <div class="absolute inset-0" data-canvas-stage>
+          <canvas data-static-canvas class="absolute inset-0 block pointer-events-none"></canvas>
+          <canvas data-live-canvas class="absolute inset-0 block touch-none"></canvas>
+        </div>
+
+        <!-- 4辺ドック移動時のドロップ先ガイド -->
+        <div
+          data-dock-guide
+          class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
+        ></div>
+
+        <!-- 4辺可動フローティングツールバー -->
+        <header
+          data-toolbar
+          class="no-touch-zoom absolute z-20 rounded-2xl border backdrop-blur-md shadow-md"
+          style="background-color: var(--cn-surface); border-color: var(--cn-border);"
+        ></header>
+
+        <!-- ポップオーバー（ペン＆手ブレ補正 / 用紙設定） -->
+        <div
+          data-popover
+          class="hidden cn-popover no-touch-zoom absolute z-30 w-72 rounded-2xl border p-4 shadow-xl space-y-4"
+          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
+        ></div>
+      </div>
+    `;
+
+    this.rootEl = this.container.querySelector<HTMLElement>('[data-canvas-root]')!;
+    this.stageEl = this.container.querySelector<HTMLElement>('[data-canvas-stage]')!;
+    this.staticCanvas = this.container.querySelector<HTMLCanvasElement>('[data-static-canvas]')!;
+    this.liveCanvas = this.container.querySelector<HTMLCanvasElement>('[data-live-canvas]')!;
+    this.toolbarEl = this.container.querySelector<HTMLElement>('[data-toolbar]')!;
+    this.popoverEl = this.container.querySelector<HTMLElement>('[data-popover]')!;
+    this.dockGuideEl = this.container.querySelector<HTMLElement>('[data-dock-guide]')!;
+
+    // ツールバー・ポップオーバー上の Safari ピンチ誤ズーム抑止
+    const prevent = (e: Event) => e.preventDefault();
+    for (const el of [this.toolbarEl, this.popoverEl]) {
+      el.addEventListener('gesturestart', prevent, { passive: false });
+      el.addEventListener('gesturechange', prevent, { passive: false });
+    }
+
+    applyThemeVars(this.rootEl, this.notebook.background.theme);
+    this.renderToolbar();
+    this.renderPopover();
+  }
+
+  private initEngine(): void {
+    this.renderer = new CanvasRenderer(this.staticCanvas, this.liveCanvas);
+
+    const page = this.getActivePage();
+    const rect = this.stageEl.getBoundingClientRect();
+    if (
+      page.sizePreset !== 'infinite' &&
+      page.camera.x === 0 &&
+      page.camera.y === 0 &&
+      page.camera.zoom === 1 &&
+      rect.width > 0
+    ) {
+      this.camera = createCenteredCamera(page, rect.width, rect.height);
+    }
+
+    this.renderer.resize(rect.width || window.innerWidth, rect.height || window.innerHeight);
+    this.renderer.requestStaticRender(page, this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.updateZoomLabel();
+
+    this.resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          this.renderer.resize(width, height);
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+          this.renderer.requestLiveRender(
+            this.activeStroke,
+            this.notebook.background,
+            this.camera,
+          );
+        }
+      }
+    });
+    this.resizeObserver.observe(this.stageEl);
+
+    this.input = new CanvasInputController(
+      this.liveCanvas,
+      {
+        getCamera: () => this.camera,
+        onCameraChange: (nextCamera) => {
+          this.camera = nextCamera;
+          this.updateZoomLabel();
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+          if (this.activeStroke) {
+            this.renderer.requestLiveRender(
+              this.activeStroke,
+              this.notebook.background,
+              this.camera,
+            );
+          }
+        },
+        onCameraCommit: (nextCamera) => {
+          this.commitPageUpdate((p) => ({
+            ...p,
+            camera: { ...nextCamera },
+          }));
+        },
+        onStrokeStart: (point) => {
+          if (this.activePopover !== 'none') {
+            this.activePopover = 'none';
+            this.renderPopover();
+          }
+          const now = Date.now();
+          const initialPoints = this.stabilizer.begin(point);
+          this.activeStroke = {
+            id: generateId('stroke'),
+            penId: this.penId,
+            color: this.penColor,
+            width: this.penWidth,
+            opacity: this.penOpacity,
+            points: initialPoints,
+            bbox: computeStrokeBBox(initialPoints, this.penWidth),
+            createdAt: now,
+            updatedAt: now,
+          };
+          this.renderer.requestLiveRender(
+            this.activeStroke,
+            this.notebook.background,
+            this.camera,
+          );
+        },
+        onStrokeMove: (points) => {
+          if (!this.activeStroke || points.length === 0) return;
+          const livePoints = this.stabilizer.push(points);
+          this.activeStroke.points = livePoints;
+          this.renderer.requestLiveRender(
+            this.activeStroke,
+            this.notebook.background,
+            this.camera,
+          );
+        },
+        onStrokeEnd: () => {
+          if (!this.activeStroke) return;
+          const finalPoints = this.stabilizer.finish();
+          const completed: Stroke = {
+            ...this.activeStroke,
+            points: finalPoints.length > 0 ? finalPoints : this.activeStroke.points,
+            bbox: computeStrokeBBox(
+              finalPoints.length > 0 ? finalPoints : this.activeStroke.points,
+              this.activeStroke.width,
+            ),
+            updatedAt: Date.now(),
+          };
+          this.activeStroke = null;
+          this.renderer.requestLiveRender(null, this.notebook.background, this.camera);
+
+          this.commitPageUpdate((p) => ({
+            ...p,
+            strokes: [...p.strokes, completed],
+            updatedAt: Date.now(),
+          }));
+          this.renderer.requestStaticRender(
+            this.getActivePage(),
+            this.notebook.background,
+            this.camera,
+          );
+        },
+        onStrokeCancel: () => {
+          if (!this.activeStroke) return;
+          this.stabilizer.reset();
+          this.activeStroke = null;
+          this.renderer.requestLiveRender(null, this.notebook.background, this.camera);
+        },
+      },
+      { stylusOnly: this.stylusOnly, panMode: this.panMode },
+    );
+  }
+
+  private commitPageUpdate(updater: (page: Page) => Page): void {
+    const activeId = this.getActivePage().id;
+    this.notebook = {
+      ...this.notebook,
+      pages: this.notebook.pages.map((p) => (p.id === activeId ? updater(p) : p)),
+      updatedAt: Date.now(),
+    };
+    this.callbacks.onNotebookChange(this.notebook);
+  }
+
+  private handleUndoLastStroke(): void {
+    const page = this.getActivePage();
+    if (page.strokes.length === 0) return;
+    this.commitPageUpdate((p) => ({
+      ...p,
+      strokes: p.strokes.slice(0, -1),
+      updatedAt: Date.now(),
+    }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+  }
+
+  private readonly handleGlobalKeyDown = (e: KeyboardEvent): void => {
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.tagName.toLowerCase() === 'input') return;
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      this.handleUndoLastStroke();
+      return;
+    }
+
+    if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'h') {
+        this.panMode = !this.panMode;
+        this.input.setPanMode(this.panMode);
+        this.renderToolbar();
+      } else if (key === 'r') {
+        this.handleResetRotation();
+      } else if (key === '0') {
+        this.handleResetView();
+      }
+    }
+  };
+
+  /** ツールバーの位置クラスをドック辺（上・下・左・右）に応じて設定 */
+  private applyToolbarPosition(): void {
+    const el = this.toolbarEl;
+    el.style.top = '';
+    el.style.bottom = '';
+    el.style.left = '';
+    el.style.right = '';
+    el.style.transform = '';
+
+    const pad = '12px';
+    if (this.dockEdge === 'top') {
+      el.style.top = `calc(${pad} + env(safe-area-inset-top, 0px))`;
+      el.style.left = pad;
+      el.style.right = pad;
+    } else if (this.dockEdge === 'bottom') {
+      el.style.bottom = `calc(${pad} + env(safe-area-inset-bottom, 0px))`;
+      el.style.left = pad;
+      el.style.right = pad;
+    } else if (this.dockEdge === 'left') {
+      el.style.left = `calc(${pad} + env(safe-area-inset-left, 0px))`;
+      el.style.top = '50%';
+      el.style.transform = 'translateY(-50%)';
+    } else {
+      el.style.right = `calc(${pad} + env(safe-area-inset-right, 0px))`;
+      el.style.top = '50%';
+      el.style.transform = 'translateY(-50%)';
+    }
+  }
+
+  /** ポップオーバーの位置をドック辺の内側に合わせて配置 */
+  private applyPopoverPosition(): void {
+    const el = this.popoverEl;
+    el.style.top = '';
+    el.style.bottom = '';
+    el.style.left = '';
+    el.style.right = '';
+    el.style.transform = '';
+
+    if (this.dockEdge === 'top') {
+      el.style.top = 'calc(72px + env(safe-area-inset-top, 0px))';
+      el.style.right = '12px';
+    } else if (this.dockEdge === 'bottom') {
+      el.style.bottom = 'calc(72px + env(safe-area-inset-bottom, 0px))';
+      el.style.right = '12px';
+    } else if (this.dockEdge === 'left') {
+      el.style.left = 'calc(76px + env(safe-area-inset-left, 0px))';
+      el.style.top = '50%';
+      el.style.transform = 'translateY(-50%)';
+    } else {
+      el.style.right = 'calc(76px + env(safe-area-inset-right, 0px))';
+      el.style.top = '50%';
+      el.style.transform = 'translateY(-50%)';
+    }
+  }
+
+  private renderToolbar(): void {
+    this.applyToolbarPosition();
+    const vertical = this.isVerticalDock();
+    const theme = this.notebook.background.theme;
+    const activePen = getPenDefinition(this.penId);
+    const stabVal = this.stabilizer.getStrength();
+
+    const divider = vertical
+      ? '<div class="w-6 h-px shrink-0" style="background-color: var(--cn-border);"></div>'
+      : '<div class="w-px h-5 shrink-0" style="background-color: var(--cn-border);"></div>';
+
+    const swatches = PEN_COLORS.map((c) => {
+      const selected = !this.panMode && this.penColor === c.value;
+      const displayColor = resolveInkColor(c.value, theme);
+      return `
+        <button
+          type="button"
+          data-pen-color="${c.value}"
+          title="${c.label}"
+          aria-label="インク色: ${c.label}"
+          class="cn-btn w-6 h-6 rounded-full shrink-0 ${
+            selected ? 'ring-2 ring-offset-1 ring-blue-500 scale-105' : 'hover:scale-105'
+          }"
+          style="background-color: ${displayColor}; border: 1.5px solid var(--cn-border);"
+        ></button>
+      `;
+    }).join('');
+
+    this.toolbarEl.innerHTML = `
+      <div class="flex ${
+        vertical
+          ? 'flex-col items-center py-2.5 px-1.5 gap-2 max-h-[88dvh] overflow-y-auto'
+          : 'flex-row items-center justify-between gap-2 px-2.5 sm:px-3.5 min-h-[52px] overflow-x-auto'
+      }">
+        <!-- ドラッグ移動ハンドル + ホームへ戻る + タイトル -->
+        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1.5 min-w-0'}">
+          <button
+            type="button"
+            data-toolbar-drag
+            title="ドラッグして上・下・左・右へ移動"
+            aria-label="ツールバーをドラッグして移動"
+            class="cn-btn shrink-0 w-8 h-8 rounded-lg flex items-center justify-center cursor-grab active:cursor-grabbing"
+            style="color: var(--cn-text-muted);"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="9" cy="6" r="1.7"></circle>
+              <circle cx="15" cy="6" r="1.7"></circle>
+              <circle cx="9" cy="12" r="1.7"></circle>
+              <circle cx="15" cy="12" r="1.7"></circle>
+              <circle cx="9" cy="18" r="1.7"></circle>
+              <circle cx="15" cy="18" r="1.7"></circle>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            data-back-home
+            title="ノート一覧へ戻る"
+            aria-label="ノート一覧へ戻る"
+            class="cn-btn shrink-0 w-9 h-9 rounded-xl flex items-center justify-center hover:opacity-80"
+            style="color: var(--cn-text);"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="19" y1="12" x2="5" y2="12"></line>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+          </button>
+
+          ${
+            vertical
+              ? ''
+              : `
+                <input
+                  type="text"
+                  data-title-input
+                  value="${escapeHtml(this.notebook.title)}"
+                  aria-label="ノートタイトル"
+                  class="min-w-0 w-28 sm:w-44 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
+                  style="color: var(--cn-text);"
+                />
+                <span
+                  data-save-label
+                  class="hidden lg:inline-block shrink-0 text-xs tabular-nums"
+                  style="color: var(--cn-text-muted);"
+                ></span>
+              `
+          }
+        </div>
+
+        ${divider}
+
+        <!-- ペン / 手のひら + ペン設定（手ブレ補正） + 色スウォッチ + 1画戻す -->
+        <div class="flex ${vertical ? 'flex-col items-center gap-2' : 'items-center gap-1.5 sm:gap-2 shrink-0'}">
+          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1">
+            <button
+              type="button"
+              data-tool-mode="pen"
+              title="ペンで描く"
+              aria-label="ペンで描く"
+              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+              style="${
+                !this.panMode
+                  ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
+                  : 'color: var(--cn-text-muted);'
+              }"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                ${activePen.iconSvg}
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              data-tool-mode="hand"
+              title="手のひら（キャンバスを自由に移動 / H / Space）"
+              aria-label="手のひら移動"
+              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+              style="${
+                this.panMode
+                  ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
+                  : 'color: var(--cn-text-muted);'
+              }"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"></path>
+                <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"></path>
+                <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"></path>
+                <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
+              </svg>
+            </button>
+          </div>
+
+          <!-- ペン種・太さ・手ブレ補正ボタン（ワンタップで開く） -->
+          <button
+            type="button"
+            data-toggle-popover="pen"
+            title="ペン種・太さ・手ブレ補正を設定"
+            aria-label="ペン設定と手ブレ補正"
+            class="cn-btn ${
+              vertical ? 'w-11 py-1.5 flex-col gap-0.5' : 'h-9 px-2.5 flex-row gap-1.5'
+            } rounded-xl border flex items-center justify-center text-xs sm:text-sm font-medium tabular-nums"
+            style="${
+              this.activePopover === 'pen'
+                ? 'border-color: var(--cn-accent); background-color: var(--cn-hover); color: var(--cn-text);'
+                : 'border-color: var(--cn-border); color: var(--cn-text);'
+            }"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 17c3.5-6 6.5-6 9 0s5.5 6 9-10"></path>
+            </svg>
+            <span>${vertical ? `${stabVal}%` : `補正 ${stabVal}%`}</span>
+          </button>
+
+          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1.5">${swatches}</div>
+
+          <button
+            type="button"
+            data-undo-stroke
+            title="1画戻す (Ctrl+Z)"
+            aria-label="1画戻す"
+            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center hover:opacity-80"
+            style="color: var(--cn-text);"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 14 4 9 9 4"></polyline>
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+            </svg>
+          </button>
+        </div>
+
+        ${divider}
+
+        <!-- 用紙設定 + スタイラス専用 + 回転/ズーム -->
+        <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1 sm:gap-1.5 shrink-0'}">
+          <button
+            type="button"
+            data-toggle-popover="bg"
+            title="用紙テーマ・罫線"
+            aria-label="用紙テーマ・罫線"
+            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2.5 gap-1.5'} rounded-xl flex items-center text-sm font-medium"
+            style="${
+              this.activePopover === 'bg'
+                ? 'background-color: var(--cn-hover); color: var(--cn-text);'
+                : 'color: var(--cn-text);'
+            }"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <line x1="3" y1="9" x2="21" y2="9"></line>
+              <line x1="3" y1="15" x2="21" y2="15"></line>
+              <line x1="9" y1="3" x2="9" y2="21"></line>
+              <line x1="15" y1="3" x2="15" y2="21"></line>
+            </svg>
+            ${vertical ? '' : '<span class="hidden xl:inline">用紙</span>'}
+          </button>
+
+          <button
+            type="button"
+            data-toggle-stylus
+            aria-pressed="${this.stylusOnly}"
+            title="スタイラス専用モード切替（ON: 指はパン＆ピンチ、Apple Pencilで描画）"
+            class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2.5 gap-1.5'} rounded-xl flex items-center text-sm font-medium border"
+            style="${
+              this.stylusOnly
+                ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+                : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+            }"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
+            </svg>
+            ${vertical ? '' : `<span class="hidden md:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
+          </button>
+
+          <button
+            type="button"
+            data-reset-rotation
+            title="クリックで回転を0°へリセット (R)"
+            class="hidden cn-btn ${vertical ? 'w-11 h-7 text-xs' : 'h-9 px-2 text-sm'} rounded-xl font-medium tabular-nums border flex items-center justify-center"
+            style="color: var(--cn-accent); border-color: var(--cn-border);"
+          >0°</button>
+
+          <button
+            type="button"
+            data-reset-zoom
+            title="クリックで100%・0°へリセット (0)"
+            class="cn-btn ${vertical ? 'w-11 h-8 text-xs' : 'h-9 px-2 text-sm'} rounded-xl font-medium tabular-nums flex items-center justify-center"
+            style="color: var(--cn-text-muted);"
+            data-zoom-label
+          >100%</button>
+        </div>
+      </div>
+    `;
+
+    this.zoomLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-zoom-label]');
+    this.rotationBtnEl = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
+    this.saveLabelEl = this.toolbarEl.querySelector<HTMLElement>('[data-save-label]');
+    this.updateZoomLabel();
+    this.updateSaveLabel();
+    this.bindToolbarEvents();
+  }
+
+  private renderPopover(): void {
+    const el = this.popoverEl;
+    if (this.activePopover === 'none') {
+      el.classList.add('hidden');
+      return;
+    }
+
+    this.applyPopoverPosition();
+    el.classList.remove('hidden');
+
+    if (this.activePopover === 'pen') {
+      const stabVal = this.stabilizer.getStrength();
+      el.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-semibold">ペン・手ブレ補正</span>
+          <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
+        </div>
+
+        <!-- ペン種（PEN_REGISTRY） -->
+        <div class="space-y-1.5">
+          <div class="text-xs font-medium" style="color: var(--cn-text-muted);">ペン種</div>
+          <div class="grid grid-cols-2 gap-1.5">
+            ${PEN_LIST.map((p) => {
+              const active = this.penId === p.id;
+              return `
+                <button
+                  type="button"
+                  data-select-pen="${p.id}"
+                  class="cn-btn flex items-center gap-2 py-2 px-2.5 rounded-xl border text-sm font-medium"
+                  style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    active ? 'var(--cn-active-bg)' : 'transparent'
+                  }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    ${p.iconSvg}
+                  </svg>
+                  <span>${p.label}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- 手ブレ補正スライダー（0%〜90%） -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-sm">
+            <label for="stabilizer-slider" class="font-medium">手ブレ補正</label>
+            <span data-stabilizer-value class="font-semibold tabular-nums" style="color: var(--cn-accent);">${stabVal}%</span>
+          </div>
+          <input
+            id="stabilizer-slider"
+            type="range"
+            min="0"
+            max="90"
+            step="5"
+            value="${stabVal}"
+            data-stabilizer-slider
+            style="touch-action: pan-x; accent-color: var(--cn-accent);"
+            class="w-full h-2 rounded-lg cursor-pointer"
+          />
+          <div class="flex justify-between text-xs tabular-nums" style="color: var(--cn-text-muted);">
+            <span>0% (オフ)</span>
+            <span>50% (標準)</span>
+            <span>90% (強)</span>
+          </div>
+        </div>
+
+        <!-- 線の太さスライダー -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-sm">
+            <label for="width-slider" class="font-medium">太さ</label>
+            <span data-width-value class="font-semibold tabular-nums" style="color: var(--cn-text-muted);">${this.penWidth.toFixed(1)}px</span>
+          </div>
+          <input
+            id="width-slider"
+            type="range"
+            min="1"
+            max="24"
+            step="0.5"
+            value="${this.penWidth}"
+            data-width-slider
+            style="touch-action: pan-x; accent-color: var(--cn-accent);"
+            class="w-full h-2 rounded-lg cursor-pointer"
+          />
+        </div>
+
+        <!-- カスタムカラー -->
+        <div class="flex items-center justify-between pt-1">
+          <span class="text-sm font-medium">自由カラー</span>
+          <input
+            type="color"
+            value="${this.penColor}"
+            data-custom-color
+            aria-label="インク色を自由に選択"
+            class="w-9 h-7 rounded-md cursor-pointer border-0 bg-transparent"
+          />
+        </div>
+      `;
+
+      this.bindPenPopoverEvents();
+      return;
+    }
+
+    // 背景設定ポップオーバー
+    const currentTheme = this.notebook.background.theme;
+    const currentPattern = this.notebook.background.pattern;
+    el.innerHTML = `
+      <div class="flex items-center justify-between">
+        <span class="text-sm font-semibold">用紙・罫線</span>
+        <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
+      </div>
+
+      <div class="space-y-2">
+        <div class="text-xs font-medium" style="color: var(--cn-text-muted);">用紙テーマ</div>
+        <div class="grid grid-cols-3 gap-2">
+          ${THEME_OPTIONS.map((t) => {
+            const tokens = getThemeTokens(t.id);
+            const active = currentTheme === t.id;
+            return `
+              <button
+                type="button"
+                data-set-theme="${t.id}"
+                class="cn-btn flex flex-col items-center gap-1.5 py-2.5 px-2 rounded-xl border text-sm font-medium"
+                style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                  active ? 'var(--cn-hover)' : 'transparent'
+                }; color: var(--cn-text);"
+              >
+                <span class="w-6 h-6 rounded-full border" style="background-color: ${tokens.canvasBg}; border-color: var(--cn-border);"></span>
+                <span>${t.label}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="space-y-2">
+        <div class="text-xs font-medium" style="color: var(--cn-text-muted);">罫線パターン</div>
+        <div class="grid grid-cols-2 gap-2">
+          ${PATTERN_OPTIONS.map((p) => {
+            const active = currentPattern === p.id;
+            return `
+              <button
+                type="button"
+                data-set-pattern="${p.id}"
+                class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                style="border-color: ${active ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                  active ? 'var(--cn-active-bg)' : 'transparent'
+                }; color: ${active ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+              >
+                ${p.label}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+
+    this.bindBgPopoverEvents();
+  }
+
+  private bindToolbarEvents(): void {
+    const dragHandle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-toolbar-drag]');
+    dragHandle?.addEventListener('pointerdown', this.handleToolbarDragStart);
+
+    const backBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-back-home]');
+    backBtn?.addEventListener('click', () => this.callbacks.onBackHome());
+
+    const titleInput = this.toolbarEl.querySelector<HTMLInputElement>('[data-title-input]');
+    titleInput?.addEventListener('input', () => {
+      this.notebook = {
+        ...this.notebook,
+        title: titleInput.value,
+        updatedAt: Date.now(),
+      };
+      this.callbacks.onNotebookChange(this.notebook);
+    });
+
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-tool-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.panMode = btn.dataset.toolMode === 'hand';
+        this.input?.setPanMode(this.panMode);
+        this.renderToolbar();
+      });
+    });
+
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-pen-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.penColor = btn.dataset.penColor || PEN_COLORS[0].value;
+        this.panMode = false;
+        this.input?.setPanMode(false);
+        this.renderToolbar();
+      });
+    });
+
+    const undoBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-undo-stroke]');
+    undoBtn?.addEventListener('click', () => this.handleUndoLastStroke());
+
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-toggle-popover]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.togglePopover as PopoverKind;
+        this.activePopover = this.activePopover === target ? 'none' : target;
+        this.renderToolbar();
+        this.renderPopover();
+      });
+    });
+
+    const toggleStylusBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-toggle-stylus]');
+    toggleStylusBtn?.addEventListener('click', () => {
+      this.stylusOnly = !this.stylusOnly;
+      this.input?.setStylusOnly(this.stylusOnly);
+      this.renderToolbar();
+    });
+
+    const resetRotationBtn =
+      this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
+    resetRotationBtn?.addEventListener('click', () => this.handleResetRotation());
+
+    const resetZoomBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-zoom]');
+    resetZoomBtn?.addEventListener('click', () => this.handleResetView());
+  }
+
+  private bindPenPopoverEvents(): void {
+    const closeBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]');
+    closeBtn?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderToolbar();
+      this.renderPopover();
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-select-pen]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextId = btn.dataset.selectPen as BuiltinPenId;
+        const def = getPenDefinition(nextId);
+        this.penId = def.id;
+        this.penWidth = def.defaultWidth;
+        this.penOpacity = def.defaultOpacity;
+        this.panMode = false;
+        this.input?.setPanMode(false);
+        this.renderToolbar();
+        this.renderPopover();
+      });
+    });
+
+    const stabSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-stabilizer-slider]');
+    const stabLabel = this.popoverEl.querySelector<HTMLElement>('[data-stabilizer-value]');
+    stabSlider?.addEventListener('input', () => {
+      const val = clampStrength(Number(stabSlider.value));
+      this.stabilizer.setStrength(val);
+      if (stabLabel) stabLabel.textContent = `${val}%`;
+      try {
+        localStorage.setItem(STORAGE_STABILIZER_KEY, String(val));
+      } catch {
+        // ignore
+      }
+      this.renderToolbar();
+    });
+
+    const widthSlider = this.popoverEl.querySelector<HTMLInputElement>('[data-width-slider]');
+    const widthLabel = this.popoverEl.querySelector<HTMLElement>('[data-width-value]');
+    widthSlider?.addEventListener('input', () => {
+      this.penWidth = Number(widthSlider.value);
+      if (widthLabel) widthLabel.textContent = `${this.penWidth.toFixed(1)}px`;
+    });
+
+    const colorInput = this.popoverEl.querySelector<HTMLInputElement>('[data-custom-color]');
+    colorInput?.addEventListener('input', () => {
+      this.penColor = colorInput.value;
+      this.panMode = false;
+      this.input?.setPanMode(false);
+      this.renderToolbar();
+    });
+  }
+
+  private bindBgPopoverEvents(): void {
+    const closeBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]');
+    closeBtn?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderToolbar();
+      this.renderPopover();
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextTheme = btn.dataset.setTheme as BackgroundTheme;
+        this.notebook = {
+          ...this.notebook,
+          background: { ...this.notebook.background, theme: nextTheme },
+          updatedAt: Date.now(),
+        };
+        applyThemeVars(this.rootEl, nextTheme);
+        this.renderToolbar();
+        this.renderPopover();
+        this.renderer.requestStaticRender(
+          this.getActivePage(),
+          this.notebook.background,
+          this.camera,
+        );
+        this.callbacks.onNotebookChange(this.notebook);
+      });
+    });
+
+    this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-set-pattern]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextPattern = btn.dataset.setPattern as BackgroundPattern;
+        this.notebook = {
+          ...this.notebook,
+          background: { ...this.notebook.background, pattern: nextPattern },
+          updatedAt: Date.now(),
+        };
+        this.renderPopover();
+        this.renderer.requestStaticRender(
+          this.getActivePage(),
+          this.notebook.background,
+          this.camera,
+        );
+        this.callbacks.onNotebookChange(this.notebook);
+      });
+    });
+  }
+
+  // ---- 4辺可動ツールバーのドラッグ移動 ----
+
+  private readonly handleToolbarDragStart = (e: PointerEvent): void => {
+    e.preventDefault();
+    e.stopPropagation();
+    this.draggingToolbarPointerId = e.pointerId;
+    this.activePopover = 'none';
+    this.renderPopover();
+
+    this.previewDockEdge = this.computeNearestEdge(e.clientX, e.clientY);
+    this.showDockGuide(this.previewDockEdge);
+
+    window.addEventListener('pointermove', this.handleToolbarDragMove);
+    window.addEventListener('pointerup', this.handleToolbarDragEnd);
+    window.addEventListener('pointercancel', this.handleToolbarDragEnd);
+  };
+
+  private readonly handleToolbarDragMove = (e: PointerEvent): void => {
+    if (e.pointerId !== this.draggingToolbarPointerId) return;
+    const edge = this.computeNearestEdge(e.clientX, e.clientY);
+    if (edge !== this.previewDockEdge) {
+      this.previewDockEdge = edge;
+      this.showDockGuide(edge);
+    }
+  };
+
+  private readonly handleToolbarDragEnd = (e: PointerEvent): void => {
+    if (e.pointerId !== this.draggingToolbarPointerId) return;
+    this.draggingToolbarPointerId = null;
+    window.removeEventListener('pointermove', this.handleToolbarDragMove);
+    window.removeEventListener('pointerup', this.handleToolbarDragEnd);
+    window.removeEventListener('pointercancel', this.handleToolbarDragEnd);
+
+    this.dockGuideEl.classList.add('hidden');
+
+    if (this.previewDockEdge && this.previewDockEdge !== this.dockEdge) {
+      this.dockEdge = this.previewDockEdge;
+      try {
+        localStorage.setItem(STORAGE_DOCK_KEY, this.dockEdge);
+      } catch {
+        // ignore
+      }
+      this.renderToolbar();
+    }
+    this.previewDockEdge = null;
+  };
+
+  private computeNearestEdge(clientX: number, clientY: number): DockEdge {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    const nx = clientX / w;
+    const ny = clientY / h;
+
+    const distances: { edge: DockEdge; d: number }[] = [
+      { edge: 'top', d: ny },
+      { edge: 'bottom', d: 1 - ny },
+      { edge: 'left', d: nx },
+      { edge: 'right', d: 1 - nx },
+    ];
+    distances.sort((a, b) => a.d - b.d);
+    return distances[0].edge;
+  }
+
+  private showDockGuide(edge: DockEdge): void {
+    const el = this.dockGuideEl;
+    el.classList.remove('hidden');
+    el.style.top = '';
+    el.style.bottom = '';
+    el.style.left = '';
+    el.style.right = '';
+    el.style.width = '';
+    el.style.height = '';
+
+    if (edge === 'top') {
+      el.style.top = '12px';
+      el.style.left = '12px';
+      el.style.right = '12px';
+      el.style.height = '54px';
+    } else if (edge === 'bottom') {
+      el.style.bottom = '12px';
+      el.style.left = '12px';
+      el.style.right = '12px';
+      el.style.height = '54px';
+    } else if (edge === 'left') {
+      el.style.left = '12px';
+      el.style.top = '16%';
+      el.style.bottom = '16%';
+      el.style.width = '60px';
+    } else {
+      el.style.right = '12px';
+      el.style.top = '16%';
+      el.style.bottom = '16%';
+      el.style.width = '60px';
+    }
+  }
+
+  private updateZoomLabel(): void {
+    if (this.zoomLabelEl) {
+      this.zoomLabelEl.textContent = `${Math.round(this.camera.zoom * 100)}%`;
+    }
+    if (this.rotationBtnEl) {
+      const deg = Math.round(((this.camera.rotation ?? 0) * 180) / Math.PI);
+      if (deg === 0) {
+        this.rotationBtnEl.classList.add('hidden');
+      } else {
+        this.rotationBtnEl.classList.remove('hidden');
+        this.rotationBtnEl.textContent = `${deg > 0 ? `+${deg}` : deg}°`;
+      }
+    }
+  }
+
+  private updateSaveLabel(): void {
+    if (!this.saveLabelEl) return;
+    const map: Record<typeof this.saveStatus, string> = {
+      idle: '',
+      saving: '保存中...',
+      saved: '保存済み',
+      error: '保存エラー',
+    };
+    this.saveLabelEl.textContent = map[this.saveStatus];
+  }
+
+  private handleResetRotation(): void {
+    if ((this.camera.rotation ?? 0) === 0) return;
+    const rect = this.stageEl.getBoundingClientRect();
+    this.camera = resetRotationAtCenter(this.camera, rect.width, rect.height);
+    this.updateZoomLabel();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.commitPageUpdate((p) => ({ ...p, camera: { ...this.camera } }));
+  }
+
+  private handleResetView(): void {
+    const rect = this.stageEl.getBoundingClientRect();
+    this.camera = createCenteredCamera(this.getActivePage(), rect.width, rect.height);
+    this.updateZoomLabel();
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.commitPageUpdate((p) => ({ ...p, camera: { ...this.camera } }));
+  }
+}

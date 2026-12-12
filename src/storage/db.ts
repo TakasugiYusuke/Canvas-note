@@ -65,10 +65,15 @@ export async function requestPersistentStorage(): Promise<StoragePersistenceStat
   }
 }
 
-/** ノート一覧を更新日時の新しい順で取得する */
+/** ノート一覧を更新日時の新しい順で取得する（軽量サマリー） */
 export async function listNotebooks(): Promise<NotebookSummary[]> {
   const notebooks = await db.notebooks.orderBy('updatedAt').reverse().toArray();
   return notebooks.map(toNotebookSummary);
+}
+
+/** ノート一覧を更新日時の新しい順で取得する（サムネイル描画用フルデータ） */
+export async function listAllNotebooks(): Promise<Notebook[]> {
+  return db.notebooks.orderBy('updatedAt').reverse().toArray();
 }
 
 /** 指定IDのノートを読み込む */
