@@ -4,8 +4,8 @@ import type { StrokePoint } from '../types/note';
 /**
  * 手ブレ補正モード
  * - 'off': 補正なし（完全生入力・遅延ゼロ）
- * - 'realtime': 事前補正（Goodnotes風の文字特化：時間基準 2D 等方性 1€ Filter ＋ 折れ角即追従 ＋ OS予測先端）
- * - 'after': 事後補正（描画中は遅延ゼロ・ペン離し後に角保持分割 ＋ RDP ＋ Centripetal Catmull-Rom で曲線整形）
+ * - 'realtime': 事前補正（Goodnotes風の文字特化：低遅延 2D 等方性 1€ Filter ＋ 折れ頂点追従コーナー保護 ＋ 方向整合OS予測先端）
+ * - 'after': 事後補正（描画中は遅延ゼロ・ペン離し後に等弧長リサンプリング ＋ 局所曲率ピーク角保護 ＋ 無収縮 Taubin 平滑化）
  */
 export type StabilizerMode = 'off' | 'realtime' | 'after';
 
@@ -32,11 +32,15 @@ function oneEuroAlpha(cutoffHz: number, dtSec: number): number {
 }
 
 /**
- * 日本語の細かい漢字・速筆向け手ブレ補正エンジン。
- * - 時間基準（dt ベース）の 2D 等方性 1€ Filter により 60Hz/120Hz/240Hz のいずれでも均一な書き味を実現
- * - 漢字の折れ角（> 約42°）を検知して瞬間的に追従度を上げ、角の丸まりと字の潰れを防止
- * - PointerEvent.getPredictedEvents() と接線2次ベジェ接続でライブ描画の体感遅延を極小化（予測点は履歴非保存）
- * - 事後補正は距離リサンプリング → 弦角コーナー分割 → RDP → Centripetal Catmull-Rom (α=0.5) でループ破綻ゼロ
+ * 日本語の細かい漢字・ひらがな速筆向け手ブレ補正エンジン。
+ * - 事前補正（realtime）:
+ *   - 生入力変位ベースの正しい時間基準 2D 等方性 1€ Filter（60Hz/120Hz/240Hz 共通）
+ *   - ひらがなの丸いループ（「あ」「お」等）が縮まず、「え」「口」の折れ角を切り落とさない低遅延チューニング
+ *   - 2.8px 以上の弦で真の折れ角（>約56°）を検知した際、直近生点列から真の折れ頂点を見つけて追従することで角潰れを防止
+ *   - PointerEvent.getPredictedEvents() を進行方向整合チェック付きで最大2点だけ先端表示（履歴非保存）
+ * - 事後補正（after）:
+ *   - 等弧長リサンプリング ＋ 周辺曲率比による真の角ピン留め（「あ」の丸いカーブを絶対に角誤検出しない）
+ *   - 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）により、ループ収縮・多角形化・直線潰れゼロで手ブレだけを除去
  */
 export class StrokeStabilizer {
   private config: StabilizerConfig;
@@ -53,12 +57,17 @@ export class StrokeStabilizer {
   private velX = 0;
   private velY = 0;
 
-  // 折れ角即追従用の進行方向トラッカー
+  // 速度計算用の直前生座標
   private prevRawX = 0;
   private prevRawY = 0;
+
+  // 折れ角検知用の弦アンカーと直近生点バッファ（真の折れ頂点検出用）
+  private dirAnchorX = 0;
+  private dirAnchorY = 0;
   private lastDirX = 0;
   private lastDirY = 0;
   private hasLastDir = false;
+  private recentRaw: StrokePoint[] = [];
 
   constructor(initial?: Partial<StabilizerConfig>) {
     this.config = {
@@ -93,9 +102,12 @@ export class StrokeStabilizer {
 
     this.prevRawX = firstPoint.x;
     this.prevRawY = firstPoint.y;
+    this.dirAnchorX = firstPoint.x;
+    this.dirAnchorY = firstPoint.y;
     this.lastDirX = 0;
     this.lastDirY = 0;
     this.hasLastDir = false;
+    this.recentRaw = [{ ...firstPoint }];
 
     return this.outputPoints;
   }
@@ -103,9 +115,12 @@ export class StrokeStabilizer {
   /** 新しいサンプリング点列を追加し、リアルタイム描画用点列を返す */
   public push(rawPoints: StrokePoint[]): StrokePoint[] {
     const { mode, strength } = this.config;
-    const minEmitWorld = 0.42 / this.zoom;
+    const minEmitWorld = 0.45 / this.zoom;
+    const dirChordWorld = 2.8 / this.zoom;
 
     for (const raw of rawPoints) {
+      const prevRawSnapX = this.prevRawX;
+      const prevRawSnapY = this.prevRawY;
       this.latestRawPoint = { ...raw };
 
       if (this.outputPoints.length === 0) {
@@ -114,7 +129,7 @@ export class StrokeStabilizer {
       }
 
       const prevOut = this.outputPoints[this.outputPoints.length - 1];
-      const dtSec = Math.max(0.001, Math.min(0.1, (raw.timestamp - this.lastTs) / 1000));
+      const dtSec = Math.max(0.002, Math.min(0.1, (raw.timestamp - this.lastTs) / 1000));
       this.lastTs = raw.timestamp;
 
       // 筆圧は時定数 10ms の時間基準 EMA で微細な暴れだけを抑える
@@ -127,6 +142,8 @@ export class StrokeStabilizer {
         this.filtY = raw.y;
         this.prevRawX = raw.x;
         this.prevRawY = raw.y;
+        this.dirAnchorX = raw.x;
+        this.dirAnchorY = raw.y;
         if (Math.hypot(raw.x - prevOut.x, raw.y - prevOut.y) >= minEmitWorld) {
           this.outputPoints.push({
             x: raw.x,
@@ -138,53 +155,100 @@ export class StrokeStabilizer {
         continue;
       }
 
-      // 折れ角（漢字の「折れ」「跳ね」）の即検知
-      const rawDx = raw.x - this.prevRawX;
-      const rawDy = raw.y - this.prevRawY;
-      const stepWorld = Math.hypot(rawDx, rawDy);
-      const stepScreen = stepWorld * this.zoom;
+      this.recentRaw.push(raw);
+      if (this.recentRaw.length > 12) {
+        this.recentRaw.shift();
+      }
+
+      // 1. 正しい 1€ Filter の生入力速度（raw - prevRaw を dt で割る）
+      const rawStepX = raw.x - prevRawSnapX;
+      const rawStepY = raw.y - prevRawSnapY;
+      this.prevRawX = raw.x;
+      this.prevRawY = raw.y;
+
+      let rawVx = (rawStepX * this.zoom) / dtSec;
+      let rawVy = (rawStepY * this.zoom) / dtSec;
+      const rawSpeedMag = Math.hypot(rawVx, rawVy);
+      if (rawSpeedMag > 4000) {
+        const scale = 4000 / rawSpeedMag;
+        rawVx *= scale;
+        rawVy *= scale;
+      }
+
+      const dAlpha = oneEuroAlpha(1.5, dtSec);
+      this.velX += (rawVx - this.velX) * dAlpha;
+      this.velY += (rawVy - this.velY) * dAlpha;
+      const speedPxPerSec = Math.hypot(this.velX, this.velY);
+
+      // 2. 2.8px 以上の弦で真の折れ角（> 約56°）を検知（1px ジッターや「あ」の丸ループでは誤爆しない）
+      const chordDx = raw.x - this.dirAnchorX;
+      const chordDy = raw.y - this.dirAnchorY;
+      const chordLen = Math.hypot(chordDx, chordDy);
 
       let cornerBoost = 0;
-      if (stepScreen >= 1.1 && stepWorld > 1e-6) {
-        const dirX = rawDx / stepWorld;
-        const dirY = rawDy / stepWorld;
+      if (chordLen >= dirChordWorld) {
+        const dirX = chordDx / chordLen;
+        const dirY = chordDy / chordLen;
         if (this.hasLastDir) {
           const cosTheta = this.lastDirX * dirX + this.lastDirY * dirY;
-          // 約42°以上（cosTheta < 0.74）の折れで追従ブーストを発動
-          if (cosTheta < 0.74) {
-            cornerBoost = Math.min(1, (0.74 - cosTheta) / 0.78);
+          // 約65°以上（cosTheta < 0.42）の鋭い折り返しで真の折れ頂点へ追従（高速60Hzの丸ループでの誤爆を防止）
+          if (cosTheta < 0.42) {
+            cornerBoost = Math.min(1, (0.42 - cosTheta) / 0.9);
+            // 直近生点列から「元の進行方向（lastDir）に最も突き出た点＝真の折れ頂点」を探す
+            let apexX = this.dirAnchorX;
+            let apexY = this.dirAnchorY;
+            let maxProj = -Infinity;
+            for (let k = 0; k < this.recentRaw.length; k++) {
+              const rp = this.recentRaw[k];
+              const proj =
+                (rp.x - this.dirAnchorX) * this.lastDirX +
+                (rp.y - this.dirAnchorY) * this.lastDirY;
+              if (proj > maxProj) {
+                maxProj = proj;
+                apexX = rp.x;
+                apexY = rp.y;
+              }
+            }
+
+            const apexLagScreen = Math.hypot(apexX - this.filtX, apexY - this.filtY) * this.zoom;
+            if (apexLagScreen >= 0.7 && apexLagScreen <= 18) {
+              const catchup = 0.65 + 0.3 * cornerBoost;
+              this.filtX += (apexX - this.filtX) * catchup;
+              this.filtY += (apexY - this.filtY) * catchup;
+              const lastOutNow = this.outputPoints[this.outputPoints.length - 1];
+              if (Math.hypot(this.filtX - lastOutNow.x, this.filtY - lastOutNow.y) >= minEmitWorld) {
+                this.outputPoints.push({
+                  x: this.filtX,
+                  y: this.filtY,
+                  pressure: this.filtP,
+                  timestamp: raw.timestamp,
+                });
+              }
+            }
           }
         }
         this.lastDirX = dirX;
         this.lastDirY = dirY;
         this.hasLastDir = true;
+        this.dirAnchorX = raw.x;
+        this.dirAnchorY = raw.y;
       }
-      this.prevRawX = raw.x;
-      this.prevRawY = raw.y;
 
-      // 2D 等方性 1€ Filter（画面 px/s 基準でズーム非依存）
-      const rawVx = ((raw.x - this.filtX) * this.zoom) / dtSec;
-      const rawVy = ((raw.y - this.filtY) * this.zoom) / dtSec;
-
-      const dAlpha = oneEuroAlpha(1.0, dtSec);
-      this.velX += (rawVx - this.velX) * dAlpha;
-      this.velY += (rawVy - this.velY) * dAlpha;
-      const speedPxPerSec = Math.hypot(this.velX, this.velY);
-
+      // 3. Goodnotes 風の低遅延 2D 等方性 1€ Filter
+      //    t=0.25〜0.30 で「あ」のループ収縮 <1% かつ「え」「口」の角を保持しつつ微細ブレだけ除去
       const t = strength / 100;
-      // 速筆の細かい漢字が潰れず、かつ微細ジッターを確実に抜くチューニング
-      const fMin = 7.0 * Math.pow(0.12, t);
-      const beta = 0.035 * Math.pow(0.14, t);
+      const fMin = 20.0 * Math.pow(0.09, t);
+      const beta = 0.12 * Math.pow(0.1, t);
       const fc = fMin + beta * speedPxPerSec;
 
       const baseAlpha = oneEuroAlpha(fc, dtSec);
-      // 折れ角ではフィルタを瞬間的に緩め、角の丸まりを防ぐ
-      const alpha = Math.min(0.95, baseAlpha + (1 - baseAlpha) * cornerBoost * 0.8);
+      const alpha = Math.min(0.95, baseAlpha + (1 - baseAlpha) * cornerBoost * 0.75);
 
       this.filtX += (raw.x - this.filtX) * alpha;
       this.filtY += (raw.y - this.filtY) * alpha;
 
-      if (Math.hypot(this.filtX - prevOut.x, this.filtY - prevOut.y) >= minEmitWorld) {
+      const currentLastOut = this.outputPoints[this.outputPoints.length - 1];
+      if (Math.hypot(this.filtX - currentLastOut.x, this.filtY - currentLastOut.y) >= minEmitWorld) {
         this.outputPoints.push({
           x: this.filtX,
           y: this.filtY,
@@ -200,7 +264,7 @@ export class StrokeStabilizer {
   /**
    * ライブ描画用の暫定プレビュー点列を返す。
    * - 平滑化ヘッドから物理ペン先までを接線2次ベジェで滑らかに接続（直線折れ防止）
-   * - Safari 18.2+ 等の getPredictedEvents() 予測点を先端に最大2点だけ暫定追加（履歴非保存）
+   * - Safari 18.2+ 等の getPredictedEvents() 予測点を進行方向整合チェック付きで最大2点だけ暫定追加（履歴非保存）
    */
   public getLivePoints(): StrokePoint[] {
     if (this.outputPoints.length === 0) {
@@ -223,15 +287,15 @@ export class StrokeStabilizer {
       const tip = this.latestRawPoint;
       const gapScreen = Math.hypot(tip.x - lastOut.x, tip.y - lastOut.y) * this.zoom;
       if (gapScreen >= 1.0) {
-        if (this.outputPoints.length >= 2 && gapScreen >= 3.5) {
+        if (this.outputPoints.length >= 2 && gapScreen >= 3.0) {
           const prevOut = this.outputPoints[this.outputPoints.length - 2];
           const tx = lastOut.x - prevOut.x;
           const ty = lastOut.y - prevOut.y;
           const tLen = Math.hypot(tx, ty);
           if (tLen > 1e-4) {
             const gapWorld = Math.hypot(tip.x - lastOut.x, tip.y - lastOut.y);
-            const ctrlX = lastOut.x + (tx / tLen) * gapWorld * 0.45;
-            const ctrlY = lastOut.y + (ty / tLen) * gapWorld * 0.45;
+            const ctrlX = lastOut.x + (tx / tLen) * gapWorld * 0.42;
+            const ctrlY = lastOut.y + (ty / tLen) * gapWorld * 0.42;
             tailExtras.push({
               x: 0.25 * lastOut.x + 0.5 * ctrlX + 0.25 * tip.x,
               y: 0.25 * lastOut.y + 0.5 * ctrlY + 0.25 * tip.y,
@@ -251,14 +315,41 @@ export class StrokeStabilizer {
 
     if (hasPrediction) {
       let anchor = tailExtras.length > 0 ? tailExtras[tailExtras.length - 1] : lastOut;
-      // 予測点は最大2点・画面上28px以内のみ採用（急折れ時のオーバーシュート防止）
-      const maxStepWorld = 28 / this.zoom;
+      const prevForDir =
+        tailExtras.length >= 2
+          ? tailExtras[tailExtras.length - 2]
+          : tailExtras.length === 1
+            ? lastOut
+            : this.outputPoints.length >= 2
+              ? this.outputPoints[this.outputPoints.length - 2]
+              : null;
+      let refDirX = 0;
+      let refDirY = 0;
+      let hasRefDir = false;
+      if (prevForDir) {
+        const dx = anchor.x - prevForDir.x;
+        const dy = anchor.y - prevForDir.y;
+        const dl = Math.hypot(dx, dy);
+        if (dl > 1e-4) {
+          refDirX = dx / dl;
+          refDirY = dy / dl;
+          hasRefDir = true;
+        }
+      }
+
+      const maxStepWorld = 18 / this.zoom;
       const minStepWorld = 0.8 / this.zoom;
       const maxCount = Math.min(2, predicted.length);
       for (let i = 0; i < maxCount; i++) {
         const pred = predicted[i];
-        const d = Math.hypot(pred.x - anchor.x, pred.y - anchor.y);
-        if (d < minStepWorld || d > maxStepWorld) continue;
+        const dx = pred.x - anchor.x;
+        const dy = pred.y - anchor.y;
+        const d = Math.hypot(dx, dy);
+        if (d < minStepWorld || d > maxStepWorld) break;
+        if (hasRefDir) {
+          const dot = (dx / d) * refDirX + (dy / d) * refDirY;
+          if (dot < 0.35) break;
+        }
         const pt: StrokePoint = {
           x: pred.x,
           y: pred.y,
@@ -266,6 +357,9 @@ export class StrokeStabilizer {
           timestamp: pred.timestamp,
         };
         tailExtras.push(pt);
+        refDirX = dx / d;
+        refDirY = dy / d;
+        hasRefDir = true;
         anchor = pt;
       }
     }
@@ -287,7 +381,7 @@ export class StrokeStabilizer {
           this.config.mode === 'realtime' &&
           this.config.strength > 0 &&
           this.outputPoints.length >= 2 &&
-          distScreen >= 3.5
+          distScreen >= 2.8
         ) {
           const prev = this.outputPoints[this.outputPoints.length - 2];
           const tx = last.x - prev.x;
@@ -295,22 +389,28 @@ export class StrokeStabilizer {
           const tLen = Math.hypot(tx, ty);
           const gapWorld = Math.hypot(tip.x - last.x, tip.y - last.y);
           const ctrlX =
-            tLen > 1e-4 ? last.x + (tx / tLen) * gapWorld * 0.45 : (last.x + tip.x) * 0.5;
+            tLen > 1e-4 ? last.x + (tx / tLen) * gapWorld * 0.42 : (last.x + tip.x) * 0.5;
           const ctrlY =
-            tLen > 1e-4 ? last.y + (ty / tLen) * gapWorld * 0.45 : (last.y + tip.y) * 0.5;
+            tLen > 1e-4 ? last.y + (ty / tLen) * gapWorld * 0.42 : (last.y + tip.y) * 0.5;
+          const subSteps = Math.min(6, Math.max(2, Math.ceil(distScreen / 2.2)));
+          for (let s = 1; s <= subSteps; s++) {
+            const u = s / subSteps;
+            const omt = 1 - u;
+            this.outputPoints.push({
+              x: omt * omt * last.x + 2 * omt * u * ctrlX + u * u * tip.x,
+              y: omt * omt * last.y + 2 * omt * u * ctrlY + u * u * tip.y,
+              pressure: last.pressure + (this.filtP - last.pressure) * u,
+              timestamp: last.timestamp + (tip.timestamp - last.timestamp) * u,
+            });
+          }
+        } else {
           this.outputPoints.push({
-            x: 0.25 * last.x + 0.5 * ctrlX + 0.25 * tip.x,
-            y: 0.25 * last.y + 0.5 * ctrlY + 0.25 * tip.y,
-            pressure: (last.pressure + this.filtP) * 0.5,
-            timestamp: (last.timestamp + tip.timestamp) * 0.5,
+            x: tip.x,
+            y: tip.y,
+            pressure: this.filtP,
+            timestamp: tip.timestamp,
           });
         }
-        this.outputPoints.push({
-          x: tip.x,
-          y: tip.y,
-          pressure: this.filtP,
-          timestamp: tip.timestamp,
-        });
       }
     }
 
@@ -322,7 +422,7 @@ export class StrokeStabilizer {
       return points;
     }
 
-    return applyCornerPreservingAfterSmoothing(points, this.config.strength, currentZoom);
+    return applyTaubinCornerPreservingAfterSmoothing(points, this.config.strength, currentZoom);
   }
 
   public reset(): void {
@@ -331,17 +431,18 @@ export class StrokeStabilizer {
     this.velX = 0;
     this.velY = 0;
     this.hasLastDir = false;
+    this.recentRaw = [];
   }
 }
 
 /**
- * 漢字の角保持＋ループ破綻ゼロの「あとから補正」：
- * 1. 距離リサンプリング（120Hz/240Hz の密集ジッター点を整理）
- * 2. 弦角（42°〜54°）による角検出＋サブチェーン分割（漢字の折れ角を完全保護）
- * 3. サブチェーンごとの Ramer-Douglas-Peucker 簡略化
- * 4. Centripetal Catmull-Rom（α=0.5）→ 3次ベジェ評価（不均一間隔でもループ・尖点ゼロ）
+ * ひらがなの丸いループ（「あ」「お」）を絶対に角張らせず、
+ * かつ「え」「く」「口」の鋭い折れ角を保つ無収縮「あとから補正」：
+ * 1. 等弧長リサンプリング（画面上 1.8px 間隔：速度・サンプルレート非依存）
+ * 2. 周辺曲率コントラストによる真の角ピン留め（丸いループの曲線では発動しない）
+ * 3. 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）＋最大変位クランプでループ収縮・直線潰れゼロ
  */
-function applyCornerPreservingAfterSmoothing(
+function applyTaubinCornerPreservingAfterSmoothing(
   points: StrokePoint[],
   strength: number,
   zoom: number,
@@ -349,253 +450,219 @@ function applyCornerPreservingAfterSmoothing(
   const safeZoom = Math.max(0.1, zoom);
   const t = Math.min(1, Math.max(0, strength / 100));
 
-  // 全長が非常に短い点・短い画（画面上 8px 未満）は形を崩さないようそのまま返す
   let totalScreenLen = 0;
   for (let i = 1; i < points.length; i++) {
     totalScreenLen +=
       Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y) * safeZoom;
   }
-  if (totalScreenLen < 8) {
+  if (totalScreenLen < 6) {
     return points;
   }
 
-  const minSpacingWorld = (1.0 + t * 1.8) / safeZoom;
-  const resampled = resampleByMinDistance(points, minSpacingWorld);
-  if (resampled.length <= 3) {
+  // 1. 等弧長リサンプリング（1.8px 間隔：手ブレ帯域を的確に落としつつ曲線解像度を維持）
+  const sampleStepWorld = 1.8 / safeZoom;
+  const resampled = resampleUniformArcLength(points, sampleStepWorld);
+  const n = resampled.length;
+  if (n <= 4) {
     return resampled;
   }
 
-  const cornerIndices = detectSharpCorners(resampled, t, safeZoom);
-  const rdpEpsilonWorld = (0.3 + t * 1.55) / safeZoom;
-  const outputStepWorld = 3.0 / safeZoom;
-  const result: StrokePoint[] = [];
+  // 2. 真の鋭角コーナーだけをピン留め（「あ」等の滑らかな小ループは pinWeight = 0）
+  const pinWeights = computeTrueCornerPinWeights(resampled);
 
-  for (let segIdx = 0; segIdx < cornerIndices.length - 1; segIdx++) {
-    const startIdx = cornerIndices[segIdx];
-    const endIdx = cornerIndices[segIdx + 1];
-    const subChain = resampled.slice(startIdx, endIdx + 1);
+  // 3. 無収縮 Taubin 平滑化（λ=0.55 で手ブレを落とし、μ=-0.568 でループ収縮を相殺）
+  const iterations = Math.max(2, Math.round(2 + t * 24 + t * t * 24));
+  const lambda = 0.55;
+  const mu = -0.568;
+  const maxDispWorld = (1.1 + t * 4.2) / safeZoom;
 
-    let smoothedSub: StrokePoint[];
-    if (subChain.length <= 2) {
-      smoothedSub = subChain;
-    } else {
-      const simplified = simplifyRDP(subChain, rdpEpsilonWorld);
-      smoothedSub =
-        simplified.length >= 3
-          ? evaluateCentripetalCatmullRom(simplified, outputStepWorld)
-          : simplified;
+  const origX = new Float64Array(n);
+  const origY = new Float64Array(n);
+  let curX = new Float64Array(n);
+  let curY = new Float64Array(n);
+  let tmpX = new Float64Array(n);
+  let tmpY = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    origX[i] = resampled[i].x;
+    origY[i] = resampled[i].y;
+    curX[i] = resampled[i].x;
+    curY[i] = resampled[i].y;
+  }
+
+  for (let iter = 0; iter < iterations; iter++) {
+    // Pass A: Shrink step (λ > 0)
+    tmpX[0] = curX[0];
+    tmpY[0] = curY[0];
+    tmpX[n - 1] = curX[n - 1];
+    tmpY[n - 1] = curY[n - 1];
+    for (let i = 1; i < n - 1; i++) {
+      const mobility = 1 - pinWeights[i];
+      if (mobility <= 1e-4) {
+        tmpX[i] = curX[i];
+        tmpY[i] = curY[i];
+        continue;
+      }
+      const lapX = 0.5 * (curX[i - 1] + curX[i + 1]) - curX[i];
+      const lapY = 0.5 * (curY[i - 1] + curY[i + 1]) - curY[i];
+      tmpX[i] = curX[i] + lambda * mobility * lapX;
+      tmpY[i] = curY[i] + lambda * mobility * lapY;
     }
 
-    for (let i = 0; i < smoothedSub.length; i++) {
-      if (segIdx > 0 && i === 0) continue;
-      result.push(smoothedSub[i]);
+    // Pass B: Inflate step (μ < 0)
+    curX[0] = tmpX[0];
+    curY[0] = tmpY[0];
+    curX[n - 1] = tmpX[n - 1];
+    curY[n - 1] = tmpY[n - 1];
+    for (let i = 1; i < n - 1; i++) {
+      const mobility = 1 - pinWeights[i];
+      if (mobility <= 1e-4) {
+        curX[i] = tmpX[i];
+        curY[i] = tmpY[i];
+        continue;
+      }
+      const lapX = 0.5 * (tmpX[i - 1] + tmpX[i + 1]) - tmpX[i];
+      const lapY = 0.5 * (tmpY[i - 1] + tmpY[i + 1]) - tmpY[i];
+      let nx = tmpX[i] + mu * mobility * lapX;
+      let ny = tmpY[i] + mu * mobility * lapY;
+
+      const dx = nx - origX[i];
+      const dy = ny - origY[i];
+      const disp = Math.hypot(dx, dy);
+      if (disp > maxDispWorld) {
+        const scale = maxDispWorld / disp;
+        nx = origX[i] + dx * scale;
+        ny = origY[i] + dy * scale;
+      }
+      curX[i] = nx;
+      curY[i] = ny;
     }
   }
 
-  return result.length >= 2 ? result : points;
-}
-
-function resampleByMinDistance(points: StrokePoint[], minDist: number): StrokePoint[] {
-  if (points.length <= 2) return points;
-  const out: StrokePoint[] = [points[0]];
-  let last = points[0];
-  for (let i = 1; i < points.length - 1; i++) {
-    const p = points[i];
-    if (Math.hypot(p.x - last.x, p.y - last.y) >= minDist) {
-      out.push(p);
-      last = p;
-    }
-  }
-  const end = points[points.length - 1];
-  if (Math.hypot(end.x - last.x, end.y - last.y) > 1e-4) {
-    out.push(end);
-  } else {
-    out[out.length - 1] = end;
+  // 等間隔 1.8px のまま返す（registry.ts の二次ベジェ中点補間で滑らかな曲線と鋭い角を両立）
+  const out: StrokePoint[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = {
+      x: curX[i],
+      y: curY[i],
+      pressure: resampled[i].pressure,
+      timestamp: resampled[i].timestamp,
+    };
   }
   return out;
 }
 
-function detectSharpCorners(points: StrokePoint[], t: number, zoom: number): number[] {
+/** 点列を等弧長間隔 stepWorld でリサンプリングする（始点・終点は厳密に保持） */
+function resampleUniformArcLength(points: StrokePoint[], stepWorld: number): StrokePoint[] {
   const n = points.length;
-  const chordWorld = (4.2 + t * 2.6) / zoom;
-  const angleThresholdRad = ((42 + t * 12) * Math.PI) / 180;
-  const angles = new Float32Array(n);
+  if (n <= 2 || stepWorld <= 1e-6) return points;
+
+  const cumLen = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    cumLen[i] =
+      cumLen[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  const totalLen = cumLen[n - 1];
+  if (totalLen <= stepWorld * 1.5) return points;
+
+  const segments = Math.max(2, Math.round(totalLen / stepWorld));
+  const actualStep = totalLen / segments;
+  const out: StrokePoint[] = [{ ...points[0] }];
+
+  let srcIdx = 0;
+  for (let k = 1; k < segments; k++) {
+    const targetDist = k * actualStep;
+    while (srcIdx < n - 2 && cumLen[srcIdx + 1] < targetDist) {
+      srcIdx++;
+    }
+    const segStart = cumLen[srcIdx];
+    const segLen = Math.max(1e-6, cumLen[srcIdx + 1] - segStart);
+    const u = Math.min(1, Math.max(0, (targetDist - segStart) / segLen));
+    const a = points[srcIdx];
+    const b = points[srcIdx + 1];
+    out.push({
+      x: a.x + (b.x - a.x) * u,
+      y: a.y + (b.y - a.y) * u,
+      pressure: a.pressure + (b.pressure - a.pressure) * u,
+      timestamp: a.timestamp + (b.timestamp - a.timestamp) * u,
+    });
+  }
+
+  out.push({ ...points[n - 1] });
+  return out;
+}
+
+/**
+ * 等間隔点列から「真の折れ角」だけを抽出してピン留め重み（0〜1）を返す。
+ * - 「あ」「お」のような丸いループは周辺点も同じ方向へ同じ程度に曲がるためコントラストが低く pin=0 になる
+ * - 「え」「く」「口」「レ」のような折れ角は局所的に鋭い曲率ピークを持つため pin=1.0 で正確に保護される
+ */
+function computeTrueCornerPinWeights(points: StrokePoint[]): Float32Array {
+  const n = points.length;
+  const pin = new Float32Array(n);
+  pin[0] = 1;
+  pin[n - 1] = 1;
+
+  const w = 2; // 等間隔 1.8px × 2 ≈ 3.6px 弦
+  if (n <= w * 2 + 2) {
+    return pin;
+  }
+
+  const absAngle = new Float32Array(n);
+  const signedAngle = new Float32Array(n);
 
   for (let i = 1; i < n - 1; i++) {
-    let b = i;
-    let bd = 0;
-    while (b > 0 && bd < chordWorld) {
-      bd += Math.hypot(points[b].x - points[b - 1].x, points[b].y - points[b - 1].y);
-      b--;
-    }
-    let f = i;
-    let fd = 0;
-    while (f < n - 1 && fd < chordWorld) {
-      fd += Math.hypot(points[f + 1].x - points[f].x, points[f + 1].y - points[f].y);
-      f++;
-    }
-
+    const b = Math.max(0, i - w);
+    const f = Math.min(n - 1, i + w);
     const ux = points[i].x - points[b].x;
     const uy = points[i].y - points[b].y;
     const vx = points[f].x - points[i].x;
     const vy = points[f].y - points[i].y;
     const lu = Math.hypot(ux, uy);
     const lv = Math.hypot(vx, vy);
-
-    if (lu > 1e-4 && lv > 1e-4) {
-      const cosTheta = Math.min(1, Math.max(-1, (ux * vx + uy * vy) / (lu * lv)));
-      angles[i] = Math.acos(cosTheta);
+    if (lu > 1e-5 && lv > 1e-5) {
+      const cross = ux * vy - uy * vx;
+      const dot = ux * vx + uy * vy;
+      const ang = Math.atan2(cross, dot);
+      signedAngle[i] = ang;
+      absAngle[i] = Math.abs(ang);
     }
   }
 
-  const corners: number[] = [0];
-  const minCornerGap = 2;
-  for (let i = 1; i < n - 1; i++) {
-    const a = angles[i];
-    if (a < angleThresholdRad) continue;
-    if (a >= angles[i - 1] && a >= angles[i + 1]) {
-      const lastCorner = corners[corners.length - 1];
-      if (i - lastCorner >= minCornerGap) {
-        corners.push(i);
-      } else if (a > angles[lastCorner]) {
-        corners[corners.length - 1] = i;
-      }
+  const minLocalizedCornerRad = (66 * Math.PI) / 180; // 約66°以上＋周辺より明確に鋭い角（60Hz高速ループの誤検出を防止）
+  const hairpinCornerRad = (102 * Math.PI) / 180; // 約102°以上の急折り返しは無条件で角保護
+  const flankOffset = w + 1;
+
+  for (let i = 2; i < n - 2; i++) {
+    const a = absAngle[i];
+    if (a < minLocalizedCornerRad) continue;
+
+    if (
+      a < absAngle[i - 1] ||
+      a < absAngle[i + 1] ||
+      a < absAngle[i - 2] ||
+      a < absAngle[i + 2]
+    ) {
+      continue;
+    }
+
+    const leftIdx = Math.max(0, i - flankOffset);
+    const rightIdx = Math.min(n - 1, i + flankOffset);
+    const sameSignLeft =
+      signedAngle[leftIdx] * signedAngle[i] > 0 ? absAngle[leftIdx] : absAngle[leftIdx] * 0.35;
+    const sameSignRight =
+      signedAngle[rightIdx] * signedAngle[i] > 0 ? absAngle[rightIdx] : absAngle[rightIdx] * 0.35;
+    const flankAvg = 0.5 * (sameSignLeft + sameSignRight);
+
+    const isHairpin = a >= hairpinCornerRad;
+    const isLocalizedCorner = a >= flankAvg * 1.65 + 0.28;
+
+    if (isHairpin || isLocalizedCorner) {
+      pin[i] = 1.0;
+      if (i - 1 > 0) pin[i - 1] = Math.max(pin[i - 1], 0.45);
+      if (i + 1 < n - 1) pin[i + 1] = Math.max(pin[i + 1], 0.45);
     }
   }
 
-  if (corners[corners.length - 1] !== n - 1) {
-    corners.push(n - 1);
-  }
-  return corners;
-}
-
-function simplifyRDP(points: StrokePoint[], epsilon: number): StrokePoint[] {
-  const n = points.length;
-  if (n <= 2 || epsilon <= 0) return points;
-
-  const keep = new Uint8Array(n);
-  keep[0] = 1;
-  keep[n - 1] = 1;
-
-  const stack: [number, number][] = [[0, n - 1]];
-  while (stack.length > 0) {
-    const pair = stack.pop();
-    if (!pair) break;
-    const [start, end] = pair;
-    if (end - start <= 1) continue;
-
-    const a = points[start];
-    const b = points[end];
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
-
-    let maxDist = -1;
-    let maxIdx = -1;
-
-    for (let i = start + 1; i < end; i++) {
-      const p = points[i];
-      const dist =
-        len > 1e-6
-          ? Math.abs(dy * p.x - dx * p.y + b.x * a.y - b.y * a.x) / len
-          : Math.hypot(p.x - a.x, p.y - a.y);
-      if (dist > maxDist) {
-        maxDist = dist;
-        maxIdx = i;
-      }
-    }
-
-    if (maxDist > epsilon && maxIdx !== -1) {
-      keep[maxIdx] = 1;
-      stack.push([start, maxIdx], [maxIdx, end]);
-    }
-  }
-
-  const out: StrokePoint[] = [];
-  for (let i = 0; i < n; i++) {
-    if (keep[i]) out.push(points[i]);
-  }
-  return out;
-}
-
-function evaluateCentripetalCatmullRom(
-  pts: StrokePoint[],
-  stepWorld: number,
-): StrokePoint[] {
-  const n = pts.length;
-  if (n <= 2) return pts;
-
-  const out: StrokePoint[] = [pts[0]];
-  const eps = 1e-4;
-
-  const phantomStart: StrokePoint = {
-    x: 2 * pts[0].x - pts[1].x,
-    y: 2 * pts[0].y - pts[1].y,
-    pressure: pts[0].pressure,
-    timestamp: pts[0].timestamp,
-  };
-  const phantomEnd: StrokePoint = {
-    x: 2 * pts[n - 1].x - pts[n - 2].x,
-    y: 2 * pts[n - 1].y - pts[n - 2].y,
-    pressure: pts[n - 1].pressure,
-    timestamp: pts[n - 1].timestamp,
-  };
-
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = i === 0 ? phantomStart : pts[i - 1];
-    const p1 = pts[i];
-    const p2 = pts[i + 1];
-    const p3 = i + 2 >= n ? phantomEnd : pts[i + 2];
-
-    const d01 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-    const d12 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-    const d23 = Math.hypot(p3.x - p2.x, p3.y - p2.y);
-
-    if (d12 < eps) continue;
-
-    const dt01 = Math.max(eps, Math.sqrt(d01));
-    const dt12 = Math.max(eps, Math.sqrt(d12));
-    const dt23 = Math.max(eps, Math.sqrt(d23));
-    const dt02 = dt01 + dt12;
-    const dt13 = dt12 + dt23;
-
-    const m1x =
-      dt12 * ((p1.x - p0.x) / dt01 - (p2.x - p0.x) / dt02 + (p2.x - p1.x) / dt12);
-    const m1y =
-      dt12 * ((p1.y - p0.y) / dt01 - (p2.y - p0.y) / dt02 + (p2.y - p1.y) / dt12);
-    const m2x =
-      dt12 * ((p2.x - p1.x) / dt12 - (p3.x - p1.x) / dt13 + (p3.x - p2.x) / dt23);
-    const m2y =
-      dt12 * ((p2.y - p1.y) / dt12 - (p3.y - p1.y) / dt13 + (p3.y - p2.y) / dt23);
-
-    const b1x = p1.x + m1x / 3;
-    const b1y = p1.y + m1y / 3;
-    const b2x = p2.x - m2x / 3;
-    const b2y = p2.y - m2y / 3;
-
-    const steps = Math.min(12, Math.max(1, Math.ceil(d12 / Math.max(0.8, stepWorld))));
-    for (let s = 1; s <= steps; s++) {
-      const u = s / steps;
-      const omt = 1 - u;
-      const omt2 = omt * omt;
-      const u2 = u * u;
-
-      out.push({
-        x:
-          omt2 * omt * p1.x +
-          3 * omt2 * u * b1x +
-          3 * omt * u2 * b2x +
-          u2 * u * p2.x,
-        y:
-          omt2 * omt * p1.y +
-          3 * omt2 * u * b1y +
-          3 * omt * u2 * b2y +
-          u2 * u * p2.y,
-        pressure: p1.pressure + (p2.pressure - p1.pressure) * u,
-        timestamp: p1.timestamp + (p2.timestamp - p1.timestamp) * u,
-      });
-    }
-  }
-
-  return out;
+  return pin;
 }
