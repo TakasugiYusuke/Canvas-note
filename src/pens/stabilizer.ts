@@ -4,8 +4,8 @@ import type { StrokePoint } from '../types/note';
 /**
  * 手ブレ補正モード
  * - 'off': 補正なし（完全生入力・遅延ゼロ）
- * - 'realtime': 事前補正（Goodnotes風の文字特化：低遅延 2D 等方性 1€ Filter ＋ 折れ頂点追従コーナー保護 ＋ 方向整合OS予測先端）
- * - 'after': 事後補正（描画中は遅延ゼロ・ペン離し後に等弧長リサンプリング ＋ 局所曲率ピーク角保護 ＋ 無収縮 Taubin 平滑化）
+ * - 'realtime': 事前補正（低速時は 1€ Filter で手ブレ除去、超速筆域はゼロ遅延へ解放し Catmull-Rom 描画へ委ねる）
+ * - 'after': 事後補正（描画中は遅延ゼロ・確定時に疎区間を Centripetal Catmull-Rom 曲線復元 → 角ピン留め無収縮 Taubin 平滑化）
  */
 export type StabilizerMode = 'off' | 'realtime' | 'after';
 
@@ -20,6 +20,8 @@ export const DEFAULT_STABILIZER_CONFIG: StabilizerConfig = {
   strength: 25,
 };
 
+const SHARP_CORNER_DOT_THRESHOLD = 0.25;
+
 export function clampStrength(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, Math.round(value)));
@@ -32,15 +34,14 @@ function oneEuroAlpha(cutoffHz: number, dtSec: number): number {
 }
 
 /**
- * 日本語の細かい漢字・ひらがな速筆向け手ブレ補正エンジン。
+ * 超速筆・細かい日本語文字向け手ブレ補正エンジン。
  * - 事前補正（realtime）:
- *   - 生入力変位ベースの正しい時間基準 2D 等方性 1€ Filter（60Hz/120Hz/240Hz 共通）
- *   - ひらがなの丸いループ（「あ」「お」等）が縮まず、「え」「口」の折れ角を切り落とさない低遅延チューニング
- *   - 2.8px 以上の弦で真の折れ角（>約56°）を検知した際、直近生点列から真の折れ頂点を見つけて追従することで角潰れを防止
- *   - PointerEvent.getPredictedEvents() を進行方向整合チェック付きで最大2点だけ先端表示（履歴非保存）
+ *   - 生入力変位ベースの 2D 等方性 1€ Filter に加え、220〜620px/s の高速域で位置遅れを滑らかにゼロへ抜く速度バイパスを搭載
+ *   - 疎な高速ステップ（>=5px）でも即追従し、丸ループの縮みと急折り返しの角削れを防止
+ *   - 2.8px 以上の弦で鋭い折れ角（>約65°）を検知した際は真の折れ頂点へ追従
  * - 事後補正（after）:
- *   - 等弧長リサンプリング ＋ 周辺曲率比による真の角ピン留め（「あ」の丸いカーブを絶対に角誤検出しない）
- *   - 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）により、ループ収縮・多角形化・直線潰れゼロで手ブレだけを除去
+ *   - 疎な高速区間（>3.2px）を直線ではなく角保護つき Centripetal Catmull-Rom 曲線上で先に細分化
+ *   - 等弧長リサンプリング → 局所曲率比の角ピン留め → 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）で多角形化ゼロ
  */
 export class StrokeStabilizer {
   private config: StabilizerConfig;
@@ -49,7 +50,6 @@ export class StrokeStabilizer {
   private outputPoints: StrokePoint[] = [];
   private latestRawPoint: StrokePoint | null = null;
 
-  // 時間基準 2D 等方性 1€ Filter 状態
   private filtX = 0;
   private filtY = 0;
   private filtP = 0.5;
@@ -57,11 +57,9 @@ export class StrokeStabilizer {
   private velX = 0;
   private velY = 0;
 
-  // 速度計算用の直前生座標
   private prevRawX = 0;
   private prevRawY = 0;
 
-  // 折れ角検知用の弦アンカーと直近生点バッファ（真の折れ頂点検出用）
   private dirAnchorX = 0;
   private dirAnchorY = 0;
   private lastDirX = 0;
@@ -160,27 +158,28 @@ export class StrokeStabilizer {
         this.recentRaw.shift();
       }
 
-      // 1. 正しい 1€ Filter の生入力速度（raw - prevRaw を dt で割る）
+      // 1. 生入力変位ベースの速度推定（2D 等方性 1€ Filter）
       const rawStepX = raw.x - prevRawSnapX;
       const rawStepY = raw.y - prevRawSnapY;
+      const stepScreen = Math.hypot(rawStepX, rawStepY) * this.zoom;
       this.prevRawX = raw.x;
       this.prevRawY = raw.y;
 
       let rawVx = (rawStepX * this.zoom) / dtSec;
       let rawVy = (rawStepY * this.zoom) / dtSec;
       const rawSpeedMag = Math.hypot(rawVx, rawVy);
-      if (rawSpeedMag > 4000) {
-        const scale = 4000 / rawSpeedMag;
+      if (rawSpeedMag > 4500) {
+        const scale = 4500 / rawSpeedMag;
         rawVx *= scale;
         rawVy *= scale;
       }
 
-      const dAlpha = oneEuroAlpha(1.5, dtSec);
+      const dAlpha = oneEuroAlpha(1.8, dtSec);
       this.velX += (rawVx - this.velX) * dAlpha;
       this.velY += (rawVy - this.velY) * dAlpha;
-      const speedPxPerSec = Math.hypot(this.velX, this.velY);
+      const speedPxPerSec = Math.max(Math.hypot(this.velX, this.velY), rawSpeedMag * 0.65);
 
-      // 2. 2.8px 以上の弦で真の折れ角（> 約56°）を検知（1px ジッターや「あ」の丸ループでは誤爆しない）
+      // 2. 2.8px 以上の弦で真の折れ角（> 約65°）を検知し、折れ頂点へ追従
       const chordDx = raw.x - this.dirAnchorX;
       const chordDy = raw.y - this.dirAnchorY;
       const chordLen = Math.hypot(chordDx, chordDy);
@@ -191,10 +190,8 @@ export class StrokeStabilizer {
         const dirY = chordDy / chordLen;
         if (this.hasLastDir) {
           const cosTheta = this.lastDirX * dirX + this.lastDirY * dirY;
-          // 約65°以上（cosTheta < 0.42）の鋭い折り返しで真の折れ頂点へ追従（高速60Hzの丸ループでの誤爆を防止）
           if (cosTheta < 0.42) {
             cornerBoost = Math.min(1, (0.42 - cosTheta) / 0.9);
-            // 直近生点列から「元の進行方向（lastDir）に最も突き出た点＝真の折れ頂点」を探す
             let apexX = this.dirAnchorX;
             let apexY = this.dirAnchorY;
             let maxProj = -Infinity;
@@ -211,8 +208,8 @@ export class StrokeStabilizer {
             }
 
             const apexLagScreen = Math.hypot(apexX - this.filtX, apexY - this.filtY) * this.zoom;
-            if (apexLagScreen >= 0.7 && apexLagScreen <= 18) {
-              const catchup = 0.65 + 0.3 * cornerBoost;
+            if (apexLagScreen >= 0.7 && apexLagScreen <= 22) {
+              const catchup = 0.7 + 0.28 * cornerBoost;
               this.filtX += (apexX - this.filtX) * catchup;
               this.filtY += (apexY - this.filtY) * catchup;
               const lastOutNow = this.outputPoints[this.outputPoints.length - 1];
@@ -234,15 +231,26 @@ export class StrokeStabilizer {
         this.dirAnchorY = raw.y;
       }
 
-      // 3. Goodnotes 風の低遅延 2D 等方性 1€ Filter
-      //    t=0.25〜0.30 で「あ」のループ収縮 <1% かつ「え」「口」の角を保持しつつ微細ブレだけ除去
+      // 3. 速度適応 1€ Filter ＋ 超速筆ゼロ遅延バイパス
+      //    低速時（手ブレが目立つ領域）は滑らかに抑え、220〜620px/s の高速域では遅れをほぼゼロへ解放し
+      //    描画側の Centripetal Catmull-Rom 3次ベジェに曲線復元を任せる
       const t = strength / 100;
       const fMin = 20.0 * Math.pow(0.09, t);
-      const beta = 0.12 * Math.pow(0.1, t);
+      const beta = 0.14 * Math.pow(0.11, t);
       const fc = fMin + beta * speedPxPerSec;
 
       const baseAlpha = oneEuroAlpha(fc, dtSec);
-      const alpha = Math.min(0.95, baseAlpha + (1 - baseAlpha) * cornerBoost * 0.75);
+      const speedU = Math.min(1, Math.max(0, (speedPxPerSec - 220) / 400));
+      const fastRelease = speedU * speedU * (3 - 2 * speedU);
+      const maxFastAlpha = Math.max(0.86, 1.0 - 0.14 * t);
+      let alpha = baseAlpha + (maxFastAlpha - baseAlpha) * fastRelease;
+
+      // 1ステップ自体が疎（>= 5px）な高速入力では位置遅れを残さない
+      if (stepScreen >= 5.0) {
+        const sparseBoost = Math.min(1, (stepScreen - 5.0) / 7.0);
+        alpha = Math.max(alpha, 0.88 + 0.1 * sparseBoost);
+      }
+      alpha = Math.min(0.98, alpha + (1 - alpha) * cornerBoost * 0.85);
 
       this.filtX += (raw.x - this.filtX) * alpha;
       this.filtY += (raw.y - this.filtY) * alpha;
@@ -263,7 +271,7 @@ export class StrokeStabilizer {
 
   /**
    * ライブ描画用の暫定プレビュー点列を返す。
-   * - 平滑化ヘッドから物理ペン先までを接線2次ベジェで滑らかに接続（直線折れ防止）
+   * - 平滑化ヘッドから物理ペン先までを接線2次ベジェで滑らかに接続
    * - Safari 18.2+ 等の getPredictedEvents() 予測点を進行方向整合チェック付きで最大2点だけ暫定追加（履歴非保存）
    */
   public getLivePoints(): StrokePoint[] {
@@ -422,7 +430,7 @@ export class StrokeStabilizer {
       return points;
     }
 
-    return applyTaubinCornerPreservingAfterSmoothing(points, this.config.strength, currentZoom);
+    return applyCurveFirstTaubinAfterSmoothing(points, this.config.strength, currentZoom);
   }
 
   public reset(): void {
@@ -436,13 +444,13 @@ export class StrokeStabilizer {
 }
 
 /**
- * ひらがなの丸いループ（「あ」「お」）を絶対に角張らせず、
- * かつ「え」「く」「口」の鋭い折れ角を保つ無収縮「あとから補正」：
- * 1. 等弧長リサンプリング（画面上 1.8px 間隔：速度・サンプルレート非依存）
- * 2. 周辺曲率コントラストによる真の角ピン留め（丸いループの曲線では発動しない）
- * 3. 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）＋最大変位クランプでループ収縮・直線潰れゼロ
+ * 超速筆の疎サンプルでも多角形化しない「曲線復元ファースト＋無収縮 Taubin」事後補正：
+ * 1. 疎区間（画面上 >3.2px）を直線ではなく角保護つき Centripetal Catmull-Rom 曲線上で先に細分化
+ * 2. 曲線復元後の点列を画面上 1.8px 等弧長リサンプリング
+ * 3. 周辺曲率コントラストによる真の角ピン留め（「あ」等の丸ループは pin=0）
+ * 4. 無収縮 Taubin 平滑化（λ=0.55, μ=-0.568）＋最大変位クランプで微細ブレだけを除去
  */
-function applyTaubinCornerPreservingAfterSmoothing(
+function applyCurveFirstTaubinAfterSmoothing(
   points: StrokePoint[],
   strength: number,
   zoom: number,
@@ -459,22 +467,25 @@ function applyTaubinCornerPreservingAfterSmoothing(
     return points;
   }
 
-  // 1. 等弧長リサンプリング（1.8px 間隔：手ブレ帯域を的確に落としつつ曲線解像度を維持）
+  // 1. 疎な高速区間を先に角保護つき Centripetal Catmull-Rom 曲線で細分化（直線多角形化を根絶）
+  const densified = densifySparseWithCatmullRom(points, 3.2 / safeZoom, 2.0 / safeZoom);
+
+  // 2. 等弧長リサンプリング（1.8px 間隔）
   const sampleStepWorld = 1.8 / safeZoom;
-  const resampled = resampleUniformArcLength(points, sampleStepWorld);
+  const resampled = resampleUniformArcLength(densified, sampleStepWorld);
   const n = resampled.length;
   if (n <= 4) {
     return resampled;
   }
 
-  // 2. 真の鋭角コーナーだけをピン留め（「あ」等の滑らかな小ループは pinWeight = 0）
+  // 3. 真の鋭角コーナーだけをピン留め
   const pinWeights = computeTrueCornerPinWeights(resampled);
 
-  // 3. 無収縮 Taubin 平滑化（λ=0.55 で手ブレを落とし、μ=-0.568 でループ収縮を相殺）
-  const iterations = Math.max(2, Math.round(2 + t * 24 + t * t * 24));
+  // 4. 無収縮 Taubin 平滑化（λ=0.55 で手ブレを落とし、μ=-0.568 でループ収縮を相殺）
+  const iterations = Math.max(2, Math.round(2 + t * 22 + t * t * 22));
   const lambda = 0.55;
   const mu = -0.568;
-  const maxDispWorld = (1.1 + t * 4.2) / safeZoom;
+  const maxDispWorld = (1.1 + t * 4.0) / safeZoom;
 
   const origX = new Float64Array(n);
   const origY = new Float64Array(n);
@@ -491,7 +502,6 @@ function applyTaubinCornerPreservingAfterSmoothing(
   }
 
   for (let iter = 0; iter < iterations; iter++) {
-    // Pass A: Shrink step (λ > 0)
     tmpX[0] = curX[0];
     tmpY[0] = curY[0];
     tmpX[n - 1] = curX[n - 1];
@@ -509,7 +519,6 @@ function applyTaubinCornerPreservingAfterSmoothing(
       tmpY[i] = curY[i] + lambda * mobility * lapY;
     }
 
-    // Pass B: Inflate step (μ < 0)
     curX[0] = tmpX[0];
     curY[0] = tmpY[0];
     curX[n - 1] = tmpX[n - 1];
@@ -539,7 +548,6 @@ function applyTaubinCornerPreservingAfterSmoothing(
     }
   }
 
-  // 等間隔 1.8px のまま返す（registry.ts の二次ベジェ中点補間で滑らかな曲線と鋭い角を両立）
   const out: StrokePoint[] = new Array(n);
   for (let i = 0; i < n; i++) {
     out[i] = {
@@ -549,6 +557,113 @@ function applyTaubinCornerPreservingAfterSmoothing(
       timestamp: resampled[i].timestamp,
     };
   }
+  return out;
+}
+
+/**
+ * 疎な区間（> sparseThresholdWorld）だけを角保護つき Centripetal Catmull-Rom 3次ベジェ曲線上で細分化する。
+ * 高速筆記で 6〜20px 間隔になった丸ループ（「あ」等）を多角形化せずに滑らかな曲線へ復元する。
+ */
+function densifySparseWithCatmullRom(
+  points: StrokePoint[],
+  sparseThresholdWorld: number,
+  targetStepWorld: number,
+): StrokePoint[] {
+  const n = points.length;
+  if (n <= 2) return points;
+
+  const out: StrokePoint[] = [points[0]];
+  const eps = 1e-4;
+
+  for (let i = 0; i < n - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const dx12 = p2.x - p1.x;
+    const dy12 = p2.y - p1.y;
+    const d12 = Math.hypot(dx12, dy12);
+    if (d12 < 1e-5) continue;
+
+    if (d12 <= sparseThresholdWorld) {
+      out.push(p2);
+      continue;
+    }
+
+    const u12x = dx12 / d12;
+    const u12y = dy12 / d12;
+
+    let p0x = 2 * p1.x - p2.x;
+    let p0y = 2 * p1.y - p2.y;
+    if (i > 0) {
+      const prev = points[i - 1];
+      const dx01 = p1.x - prev.x;
+      const dy01 = p1.y - prev.y;
+      const d01 = Math.hypot(dx01, dy01);
+      if (d01 > 1e-5 && (dx01 / d01) * u12x + (dy01 / d01) * u12y >= SHARP_CORNER_DOT_THRESHOLD) {
+        p0x = prev.x;
+        p0y = prev.y;
+      }
+    }
+
+    let p3x = 2 * p2.x - p1.x;
+    let p3y = 2 * p2.y - p1.y;
+    if (i + 2 < n) {
+      const next = points[i + 2];
+      const dx23 = next.x - p2.x;
+      const dy23 = next.y - p2.y;
+      const d23 = Math.hypot(dx23, dy23);
+      if (d23 > 1e-5 && u12x * (dx23 / d23) + u12y * (dy23 / d23) >= SHARP_CORNER_DOT_THRESHOLD) {
+        p3x = next.x;
+        p3y = next.y;
+      }
+    }
+
+    const d01 = Math.hypot(p1.x - p0x, p1.y - p0y);
+    const d23 = Math.hypot(p3x - p2.x, p3y - p2.y);
+    const dt01 = Math.max(eps, Math.sqrt(d01));
+    const dt12 = Math.max(eps, Math.sqrt(d12));
+    const dt23 = Math.max(eps, Math.sqrt(d23));
+    const dt02 = dt01 + dt12;
+    const dt13 = dt12 + dt23;
+
+    let h1x = (dt12 * ((p1.x - p0x) / dt01 - (p2.x - p0x) / dt02 + (p2.x - p1.x) / dt12)) / 3;
+    let h1y = (dt12 * ((p1.y - p0y) / dt01 - (p2.y - p0y) / dt02 + (p2.y - p1.y) / dt12)) / 3;
+    let h2x = (dt12 * ((p2.x - p1.x) / dt12 - (p3x - p1.x) / dt13 + (p3x - p2.x) / dt23)) / 3;
+    let h2y = (dt12 * ((p2.y - p1.y) / dt12 - (p3y - p1.y) / dt13 + (p3y - p2.y) / dt23)) / 3;
+
+    const maxHandle = d12 * 0.55;
+    const h1Len = Math.hypot(h1x, h1y);
+    if (h1Len > maxHandle) {
+      const s = maxHandle / h1Len;
+      h1x *= s;
+      h1y *= s;
+    }
+    const h2Len = Math.hypot(h2x, h2y);
+    if (h2Len > maxHandle) {
+      const s = maxHandle / h2Len;
+      h2x *= s;
+      h2y *= s;
+    }
+
+    const b1x = p1.x + h1x;
+    const b1y = p1.y + h1y;
+    const b2x = p2.x - h2x;
+    const b2y = p2.y - h2y;
+
+    const steps = Math.min(16, Math.max(2, Math.ceil(d12 / Math.max(0.5, targetStepWorld))));
+    for (let s = 1; s <= steps; s++) {
+      const u = s / steps;
+      const omt = 1 - u;
+      const omt2 = omt * omt;
+      const u2 = u * u;
+      out.push({
+        x: omt2 * omt * p1.x + 3 * omt2 * u * b1x + 3 * omt * u2 * b2x + u2 * u * p2.x,
+        y: omt2 * omt * p1.y + 3 * omt2 * u * b1y + 3 * omt * u2 * b2y + u2 * u * p2.y,
+        pressure: p1.pressure + (p2.pressure - p1.pressure) * u,
+        timestamp: p1.timestamp + (p2.timestamp - p1.timestamp) * u,
+      });
+    }
+  }
+
   return out;
 }
 
@@ -594,8 +709,6 @@ function resampleUniformArcLength(points: StrokePoint[], stepWorld: number): Str
 
 /**
  * 等間隔点列から「真の折れ角」だけを抽出してピン留め重み（0〜1）を返す。
- * - 「あ」「お」のような丸いループは周辺点も同じ方向へ同じ程度に曲がるためコントラストが低く pin=0 になる
- * - 「え」「く」「口」「レ」のような折れ角は局所的に鋭い曲率ピークを持つため pin=1.0 で正確に保護される
  */
 function computeTrueCornerPinWeights(points: StrokePoint[]): Float32Array {
   const n = points.length;
@@ -629,8 +742,8 @@ function computeTrueCornerPinWeights(points: StrokePoint[]): Float32Array {
     }
   }
 
-  const minLocalizedCornerRad = (66 * Math.PI) / 180; // 約66°以上＋周辺より明確に鋭い角（60Hz高速ループの誤検出を防止）
-  const hairpinCornerRad = (102 * Math.PI) / 180; // 約102°以上の急折り返しは無条件で角保護
+  const minLocalizedCornerRad = (66 * Math.PI) / 180;
+  const hairpinCornerRad = (102 * Math.PI) / 180;
   const flankOffset = w + 1;
 
   for (let i = 2; i < n - 2; i++) {

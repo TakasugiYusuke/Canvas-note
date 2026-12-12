@@ -5,10 +5,13 @@ import {
   type CustomPenProfile,
   type PenId,
   type Stroke,
+  type StrokePoint,
 } from '../types/note';
 import { resolveInkColor } from '../ui/theme';
 
 const STORAGE_CUSTOM_PENS_KEY = 'canvasnote:customPens';
+/** これ未満の内積（約75.5°超の急折り返し）は角として扱い接線オーバーシュートを防ぐ */
+const SHARP_CORNER_DOT_THRESHOLD = 0.25;
 
 export interface StrokeRenderOptions {
   /** ライブ描画中か（true 時は終端の抜きテーパーを抑止して先端の伸縮を防ぐ） */
@@ -45,9 +48,103 @@ const PEN_ICONS: Record<BuiltinPenId, string> = {
     '<line x1="3" y1="12" x2="7" y2="12"></line><line x1="10" y1="12" x2="14" y2="12"></line><line x1="17" y1="12" x2="21" y2="12"></line>',
 };
 
-/** 二次ベジェ曲線で一定幅の滑らかなパスを描画する */
+/**
+ * 角保護つき Centripetal Catmull-Rom（α=0.5）の1区間（points[i] → points[i+1]）を
+ * 3次ベジェ曲線（bezierCurveTo）として Canvas パスへ追加する。
+ * - 全入力点を正確に通過するため、超速筆で点が疎になっても「あ」の丸ループが縮まない
+ * - 急折り返し（約75.5°超）では端点接線を弦方向へリセットし、「え」「口」の角を鋭く保つ
+ */
+function appendCatmullRomBezierSegment(
+  ctx: CanvasRenderingContext2D,
+  points: readonly StrokePoint[],
+  i: number,
+): void {
+  const n = points.length;
+  const p1 = points[i];
+  const p2 = points[i + 1];
+  const dx12 = p2.x - p1.x;
+  const dy12 = p2.y - p1.y;
+  const d12 = Math.hypot(dx12, dy12);
+  if (d12 < 1e-5) return;
+
+  const u12x = dx12 / d12;
+  const u12y = dy12 / d12;
+
+  // p0 側の決定（始点または鋭角折り返しでは仮想反射点を使い接線オーバーシュートを防ぐ）
+  let p0x = 2 * p1.x - p2.x;
+  let p0y = 2 * p1.y - p2.y;
+  if (i > 0) {
+    const prev = points[i - 1];
+    const dx01 = p1.x - prev.x;
+    const dy01 = p1.y - prev.y;
+    const d01 = Math.hypot(dx01, dy01);
+    if (d01 > 1e-5) {
+      const dot1 = (dx01 / d01) * u12x + (dy01 / d01) * u12y;
+      if (dot1 >= SHARP_CORNER_DOT_THRESHOLD) {
+        p0x = prev.x;
+        p0y = prev.y;
+      }
+    }
+  }
+
+  // p3 側の決定（終点または鋭角折り返しでは仮想反射点を使う）
+  let p3x = 2 * p2.x - p1.x;
+  let p3y = 2 * p2.y - p1.y;
+  if (i + 2 < n) {
+    const next = points[i + 2];
+    const dx23 = next.x - p2.x;
+    const dy23 = next.y - p2.y;
+    const d23 = Math.hypot(dx23, dy23);
+    if (d23 > 1e-5) {
+      const dot2 = u12x * (dx23 / d23) + u12y * (dy23 / d23);
+      if (dot2 >= SHARP_CORNER_DOT_THRESHOLD) {
+        p3x = next.x;
+        p3y = next.y;
+      }
+    }
+  }
+
+  const eps = 1e-4;
+  const d01 = Math.hypot(p1.x - p0x, p1.y - p0y);
+  const d23 = Math.hypot(p3x - p2.x, p3y - p2.y);
+
+  const dt01 = Math.max(eps, Math.sqrt(d01));
+  const dt12 = Math.max(eps, Math.sqrt(d12));
+  const dt23 = Math.max(eps, Math.sqrt(d23));
+  const dt02 = dt01 + dt12;
+  const dt13 = dt12 + dt23;
+
+  let h1x =
+    (dt12 * ((p1.x - p0x) / dt01 - (p2.x - p0x) / dt02 + (p2.x - p1.x) / dt12)) / 3;
+  let h1y =
+    (dt12 * ((p1.y - p0y) / dt01 - (p2.y - p0y) / dt02 + (p2.y - p1.y) / dt12)) / 3;
+  let h2x =
+    (dt12 * ((p2.x - p1.x) / dt12 - (p3x - p1.x) / dt13 + (p3x - p2.x) / dt23)) / 3;
+  let h2y =
+    (dt12 * ((p2.y - p1.y) / dt12 - (p3y - p1.y) / dt13 + (p3y - p2.y) / dt23)) / 3;
+
+  // 極端なスパイクで制御ハンドルが膨らみすぎないよう安全クランプ
+  const maxHandle = d12 * 0.55;
+  const h1Len = Math.hypot(h1x, h1y);
+  if (h1Len > maxHandle) {
+    const s = maxHandle / h1Len;
+    h1x *= s;
+    h1y *= s;
+  }
+  const h2Len = Math.hypot(h2x, h2y);
+  if (h2Len > maxHandle) {
+    const s = maxHandle / h2Len;
+    h2x *= s;
+    h2y *= s;
+  }
+
+  ctx.bezierCurveTo(p1.x + h1x, p1.y + h1y, p2.x - h2x, p2.y - h2y, p2.x, p2.y);
+}
+
+/** 角保護つき Centripetal Catmull-Rom 3次ベジェ曲線で一定幅の滑らかなパスを描画する */
 function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   const { points } = stroke;
+  if (points.length === 0) return;
   if (points.length === 1) {
     const p = points[0];
     ctx.beginPath();
@@ -59,21 +156,17 @@ function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke):
   ctx.lineWidth = stroke.width;
   ctx.beginPath();
   ctx.moveTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length - 1; i++) {
-    const curr = points[i];
-    const next = points[i + 1];
-    ctx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) * 0.5, (curr.y + next.y) * 0.5);
+  for (let i = 0; i < points.length - 1; i++) {
+    appendCatmullRomBezierSegment(ctx, points, i);
   }
-  const last = points[points.length - 1];
-  ctx.lineTo(last.x, last.y);
   ctx.stroke();
 }
 
 /**
- * ねじれ・ループ破綻が100%起きない Goodnotes 風の可変幅ベジェ描画。
- * - 急な折り返しや細かい漢字のループでも絶対に輪郭が裏返らず、軽量で高速
- * - 距離（Arc-Length）ベースの自然な入り抜きテーパー＋上品な筆圧/速度強弱（0.62〜1.22倍）
- * - 幅差が小さい連続区間を1つの quadraticCurveTo パスへバッチ結合して高速描画
+ * 超速筆・細かい漢字に強い角保護つき Centripetal Catmull-Rom 可変幅3次ベジェ描画。
+ * - 全入力点を通過するため疎な高速入力でも「あ」の丸ループが縮まず、急折り返しの角も削れない
+ * - 距離（Arc-Length）ベースの自然な入り抜きテーパー＋上品な筆圧/速度強弱（0.68〜1.16倍）
+ * - 幅差が小さい連続区間を1つの bezierCurveTo パスへバッチ結合して高速描画
  */
 function drawSmoothVariableWidth(
   ctx: CanvasRenderingContext2D,
@@ -171,34 +264,24 @@ function drawSmoothVariableWidth(
     prevW = smoothW;
   }
 
-  // 3. 二次ベジェ中点補間＋幅バッチング（継ぎ目段差を低減）
-  let prevMidX = points[0].x;
-  let prevMidY = points[0].y;
+  // 3. 角保護つき Centripetal Catmull-Rom 3次ベジェ＋幅バッチング
   let batchW = (widths[0] + widths[1]) * 0.5;
   const batchThreshold = Math.max(0.14, safeBaseW * 0.075);
 
   ctx.lineWidth = batchW;
   ctx.beginPath();
-  ctx.moveTo(prevMidX, prevMidY);
+  ctx.moveTo(points[0].x, points[0].y);
 
-  for (let i = 1; i < n; i++) {
-    const prev = points[i - 1];
-    const curr = points[i];
-    const midX = i === n - 1 ? curr.x : (prev.x + curr.x) * 0.5;
-    const midY = i === n - 1 ? curr.y : (prev.y + curr.y) * 0.5;
-    const segW = (widths[i - 1] + widths[i]) * 0.5;
-
+  for (let i = 0; i < n - 1; i++) {
+    const segW = (widths[i] + widths[i + 1]) * 0.5;
     if (Math.abs(segW - batchW) > batchThreshold) {
       ctx.stroke();
       batchW = segW;
       ctx.lineWidth = batchW;
       ctx.beginPath();
-      ctx.moveTo(prevMidX, prevMidY);
+      ctx.moveTo(points[i].x, points[i].y);
     }
-    ctx.quadraticCurveTo(prev.x, prev.y, midX, midY);
-
-    prevMidX = midX;
-    prevMidY = midY;
+    appendCatmullRomBezierSegment(ctx, points, i);
   }
   ctx.stroke();
 }
