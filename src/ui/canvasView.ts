@@ -1,11 +1,19 @@
 import {
   createCenteredCamera,
   resetRotationAtCenter,
+  screenToWorld,
   worldToScreen,
   type Point2D,
 } from '../engine/camera';
 import { CanvasInputController } from '../engine/input';
 import { CanvasRenderer, type LiveOverlay } from '../engine/renderer';
+import { importMediaFile } from '../io/importer';
+import {
+  buildPdfFileName,
+  exportAndSaveVectorPdf,
+  type PdfExportMode,
+  type PdfPageScope,
+} from '../io/pdfExporter';
 import { getPenDefinition, PEN_LIST } from '../pens/registry';
 import { clampStrength, StrokeStabilizer } from '../pens/stabilizer';
 import { PixelEraserSession } from '../tools/eraser';
@@ -241,6 +249,11 @@ export class CanvasView {
   private dockEdge: DockEdge = loadSavedDock();
   private activePopover: PopoverKind = 'none';
   private pagesModalOpen = false;
+  private pdfModalOpen = false;
+  private pdfExportMode: PdfExportMode = 'print-white';
+  private pdfPageScope: PdfPageScope = 'all';
+  private isExportingPdf = false;
+  private importStatusText = '';
   private saveStatus: 'idle' | 'saving' | 'saved' | 'error' = 'saved';
 
   private draggingToolbarPointerId: number | null = null;
@@ -255,6 +268,8 @@ export class CanvasView {
   private popoverEl!: HTMLElement;
   private selectionBarEl!: HTMLElement;
   private pagesModalEl!: HTMLElement;
+  private pdfModalEl!: HTMLElement;
+  private fileInputEl!: HTMLInputElement;
   private dockGuideEl!: HTMLElement;
   private zoomLabelEl: HTMLElement | null = null;
   private rotationBtnEl: HTMLButtonElement | null = null;
@@ -377,6 +392,17 @@ export class CanvasView {
 
         <!-- 複数ページサムネイル一覧モーダル -->
         <div data-pages-modal class="hidden fixed inset-0 z-40"></div>
+
+        <!-- ベクターPDF書き出しモーダル -->
+        <div data-pdf-modal class="hidden fixed inset-0 z-40"></div>
+
+        <!-- 画像・PDF読み込み用ファイル入力 -->
+        <input
+          type="file"
+          data-media-file-input
+          accept="image/*,application/pdf"
+          class="hidden"
+        />
       </div>
     `;
 
@@ -389,7 +415,15 @@ export class CanvasView {
     this.popoverEl = this.container.querySelector<HTMLElement>('[data-popover]')!;
     this.selectionBarEl = this.container.querySelector<HTMLElement>('[data-selection-bar]')!;
     this.pagesModalEl = this.container.querySelector<HTMLElement>('[data-pages-modal]')!;
+    this.pdfModalEl = this.container.querySelector<HTMLElement>('[data-pdf-modal]')!;
+    this.fileInputEl = this.container.querySelector<HTMLInputElement>('[data-media-file-input]')!;
     this.dockGuideEl = this.container.querySelector<HTMLElement>('[data-dock-guide]')!;
+
+    this.fileInputEl.addEventListener('change', () => {
+      const file = this.fileInputEl.files?.[0];
+      this.fileInputEl.value = '';
+      if (file) void this.handleImportFile(file);
+    });
 
     const prevent = (e: Event) => e.preventDefault();
     for (const el of [this.navPillEl, this.toolbarEl, this.popoverEl, this.selectionBarEl]) {
@@ -1023,6 +1057,11 @@ export class CanvasView {
     }
 
     if (e.key === 'Escape') {
+      if (this.pdfModalOpen) {
+        this.pdfModalOpen = false;
+        this.renderPdfModal();
+        return;
+      }
       if (this.pagesModalOpen) {
         this.pagesModalOpen = false;
         this.renderPagesModal();
@@ -1157,13 +1196,45 @@ export class CanvasView {
         </div>
       </div>
 
-      <!-- 右側: 保存状態・用紙設定・スタイラス専用・回転/ズーム -->
-      <div class="flex items-center gap-1.5 shrink-0">
+      <!-- 右側: 保存状態・読込・PDF出力・用紙設定・スタイラス専用・回転/ズーム -->
+      <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
         <span
           data-save-label
-          class="hidden lg:inline-block shrink-0 text-xs tabular-nums pr-1"
+          class="hidden xl:inline-block shrink-0 text-xs tabular-nums pr-1"
           style="color: var(--cn-text-muted);"
         ></span>
+
+        <button
+          type="button"
+          data-import-media
+          title="画像または複数ページPDFを読み込む"
+          aria-label="画像・PDFを読み込む"
+          class="cn-btn h-8 px-2 rounded-lg flex items-center gap-1 text-xs font-medium hover:opacity-80"
+          style="color: var(--cn-text);"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          <span class="hidden md:inline">読込</span>
+        </button>
+
+        <button
+          type="button"
+          data-open-pdf-modal
+          title="ベクターPDFとして書き出す"
+          aria-label="ベクターPDF書き出し"
+          class="cn-btn h-8 px-2 rounded-lg flex items-center gap-1 text-xs font-medium hover:opacity-80"
+          style="color: var(--cn-text);"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path>
+            <polyline points="16 6 12 2 8 6"></polyline>
+            <line x1="12" y1="2" x2="12" y2="15"></line>
+          </svg>
+          <span class="hidden md:inline">PDF</span>
+        </button>
 
         <button
           type="button"
@@ -1266,6 +1337,20 @@ export class CanvasView {
     this.navPillEl.querySelector('[data-add-page]')?.addEventListener('click', () =>
       this.addPageAfterCurrent(),
     );
+
+    this.navPillEl.querySelector('[data-import-media]')?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderPopover();
+      this.fileInputEl.click();
+    });
+
+    this.navPillEl.querySelector('[data-open-pdf-modal]')?.addEventListener('click', () => {
+      this.activePopover = 'none';
+      this.renderPopover();
+      this.pdfModalOpen = true;
+      this.pdfPageScope = this.notebook.pages.length > 1 ? 'all' : 'current';
+      this.renderPdfModal();
+    });
 
     this.navPillEl.querySelector('[data-toggle-popover="bg"]')?.addEventListener('click', () => {
       this.activePopover = this.activePopover === 'bg' ? 'none' : 'bg';
@@ -2416,8 +2501,221 @@ export class CanvasView {
     }
   }
 
+  // ---- 画像・複数ページPDF読み込み＆ベクターPDF書き出し ----
+
+  private async handleImportFile(file: File): Promise<void> {
+    const page = this.getActivePage();
+    const rect = this.stageEl.getBoundingClientRect();
+    const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
+
+    let anchorX: number;
+    let anchorY: number;
+    let maxWidth: number | undefined;
+
+    if (isPaged && page.width) {
+      anchorX = page.width * 0.5;
+      anchorY = 40;
+      maxWidth = page.width - 48;
+    } else {
+      const center = screenToWorld(this.camera, rect.width * 0.5, rect.height * 0.35);
+      anchorX = center.x;
+      anchorY = center.y;
+    }
+
+    this.importStatusText = '読み込み中...';
+    this.updateSaveLabel();
+
+    try {
+      const assets = await importMediaFile(file, {
+        anchorX,
+        anchorY,
+        maxWidth,
+        onProgress: (curr, total) => {
+          this.importStatusText = `PDF展開中 (${curr}/${total})`;
+          this.updateSaveLabel();
+        },
+      });
+
+      this.commitPageUpdate((p) => ({
+        ...p,
+        assets: [...p.assets, ...assets],
+        updatedAt: Date.now(),
+      }));
+      this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      this.renderer.flush();
+    } catch (err) {
+      console.error('[CanvasNote] Import failed:', err);
+      alert(err instanceof Error ? err.message : 'ファイルの読み込みに失敗しました');
+    } finally {
+      this.importStatusText = '';
+      this.updateSaveLabel();
+    }
+  }
+
+  private renderPdfModal(): void {
+    const el = this.pdfModalEl;
+    if (!this.pdfModalOpen) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+
+    el.classList.remove('hidden');
+    const totalPages = this.notebook.pages.length;
+    const fileName = buildPdfFileName(this.notebook.title);
+
+    el.innerHTML = `
+      <div class="w-full h-full bg-slate-950/50 flex items-center justify-center p-4" data-pdf-backdrop>
+        <div
+          class="cn-popover w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden"
+          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
+          role="dialog"
+          aria-modal="true"
+          aria-label="ベクターPDF書き出し"
+        >
+          <div class="px-5 py-4 border-b flex items-center justify-between" style="border-color: var(--cn-border);">
+            <h2 class="text-base font-semibold">ベクターPDF書き出し</h2>
+            <button type="button" data-close-pdf aria-label="閉じる" class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
+          </div>
+
+          <div class="p-5 space-y-4">
+            <div class="space-y-1.5">
+              <div class="text-xs font-medium" style="color: var(--cn-text-muted);">出力モード</div>
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-pdf-mode="print-white"
+                  class="cn-btn p-3 rounded-xl border text-left"
+                  style="border-color: ${this.pdfExportMode === 'print-white' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    this.pdfExportMode === 'print-white' ? 'var(--cn-hover)' : 'transparent'
+                  };"
+                >
+                  <div class="text-sm font-semibold">白背景・印刷向け</div>
+                  <div class="text-xs mt-0.5" style="color: var(--cn-text-muted);">色化けゼロで印刷最適</div>
+                </button>
+                <button
+                  type="button"
+                  data-pdf-mode="as-is"
+                  class="cn-btn p-3 rounded-xl border text-left"
+                  style="border-color: ${this.pdfExportMode === 'as-is' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                    this.pdfExportMode === 'as-is' ? 'var(--cn-hover)' : 'transparent'
+                  };"
+                >
+                  <div class="text-sm font-semibold">見たまま出力</div>
+                  <div class="text-xs mt-0.5" style="color: var(--cn-text-muted);">テーマ・方眼を再現</div>
+                </button>
+              </div>
+            </div>
+
+            ${
+              totalPages > 1
+                ? `
+                  <div class="space-y-1.5">
+                    <div class="text-xs font-medium" style="color: var(--cn-text-muted);">出力範囲</div>
+                    <div class="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        data-pdf-scope="all"
+                        class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                        style="border-color: ${this.pdfPageScope === 'all' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                          this.pdfPageScope === 'all' ? 'var(--cn-active-bg)' : 'transparent'
+                        }; color: ${this.pdfPageScope === 'all' ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                      >全ページ (${totalPages}P)</button>
+                      <button
+                        type="button"
+                        data-pdf-scope="current"
+                        class="cn-btn py-2 px-3 rounded-xl border text-sm font-medium"
+                        style="border-color: ${this.pdfPageScope === 'current' ? 'var(--cn-accent)' : 'var(--cn-border)'}; background-color: ${
+                          this.pdfPageScope === 'current' ? 'var(--cn-active-bg)' : 'transparent'
+                        }; color: ${this.pdfPageScope === 'current' ? 'var(--cn-active-text)' : 'var(--cn-text)'};"
+                      >現在のページのみ</button>
+                    </div>
+                  </div>
+                `
+                : ''
+            }
+
+            <div class="rounded-xl p-3 text-xs space-y-1" style="background-color: var(--cn-hover); color: var(--cn-text-muted);">
+              <div>ファイル名: <strong style="color: var(--cn-text);">${escapeHtml(fileName)}</strong></div>
+              <div>手書き線はすべて拡大しても荒れないベクターパスで出力されます。iPadでは共有シートから保存先を選べます。</div>
+            </div>
+
+            <div class="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-close-pdf
+                class="cn-btn h-10 px-4 rounded-xl text-sm font-medium"
+                style="color: var(--cn-text-muted);"
+              >キャンセル</button>
+              <button
+                type="button"
+                data-run-pdf-export
+                ${this.isExportingPdf ? 'disabled' : ''}
+                class="cn-btn h-10 px-5 rounded-xl text-sm font-medium"
+                style="background-color: var(--cn-active-bg); color: var(--cn-active-text);"
+              >${this.isExportingPdf ? '生成中...' : 'PDFを書き出す'}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    el.querySelector('[data-pdf-backdrop]')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget && !this.isExportingPdf) {
+        this.pdfModalOpen = false;
+        this.renderPdfModal();
+      }
+    });
+    el.querySelectorAll('[data-close-pdf]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.isExportingPdf) return;
+        this.pdfModalOpen = false;
+        this.renderPdfModal();
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-pdf-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.pdfExportMode = btn.dataset.pdfMode as PdfExportMode;
+        this.renderPdfModal();
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>('[data-pdf-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.pdfPageScope = btn.dataset.pdfScope as PdfPageScope;
+        this.renderPdfModal();
+      });
+    });
+    el.querySelector('[data-run-pdf-export]')?.addEventListener('click', () => {
+      void this.handleRunPdfExport();
+    });
+  }
+
+  private async handleRunPdfExport(): Promise<void> {
+    if (this.isExportingPdf) return;
+    this.isExportingPdf = true;
+    this.renderPdfModal();
+    try {
+      await exportAndSaveVectorPdf(this.notebook, {
+        mode: this.pdfExportMode,
+        scope: this.pdfPageScope,
+        margin: 40,
+      });
+      this.pdfModalOpen = false;
+    } catch (err) {
+      console.error('[CanvasNote] PDF export failed:', err);
+      alert('PDF書き出しに失敗しました');
+    } finally {
+      this.isExportingPdf = false;
+      this.renderPdfModal();
+    }
+  }
+
   private updateSaveLabel(): void {
     if (!this.saveLabelEl) return;
+    if (this.importStatusText) {
+      this.saveLabelEl.textContent = this.importStatusText;
+      return;
+    }
     const map: Record<typeof this.saveStatus, string> = {
       idle: '',
       saving: '保存中...',
