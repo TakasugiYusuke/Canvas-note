@@ -155,11 +155,12 @@ function loadSavedEraserRadius(): number {
 
 function loadSavedMultiTap(): boolean {
   try {
-    return localStorage.getItem(STORAGE_MULTITAP_KEY) === 'true';
+    const raw = localStorage.getItem(STORAGE_MULTITAP_KEY);
+    if (raw === 'false') return false;
   } catch {
     // ignore
   }
-  return false;
+  return true;
 }
 
 /** ページサムネイル用のミニSVG生成 */
@@ -1871,8 +1872,8 @@ export class CanvasView {
 
       <div class="pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--cn-border);">
         <div class="text-xs">
-          <div class="font-medium">2本指/3本指タップで戻す</div>
-          <div style="color: var(--cn-text-muted);">誤爆防止のため初期OFF</div>
+          <div class="font-medium">2本指/3本指タップで戻す・進む</div>
+          <div style="color: var(--cn-text-muted);">2本指＝戻す / 3本指＝進む</div>
         </div>
         <button
           type="button"

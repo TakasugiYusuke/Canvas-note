@@ -27,7 +27,7 @@ export interface CanvasInputOptions {
   stylusOnly?: boolean;
   /** 手のひら（移動）モード */
   panMode?: boolean;
-  /** 2本指/3本指タップのUndo/Redo（Task 4 決定 3: B — 初期OFF） */
+  /** 2本指/3本指タップのUndo/Redo（初期ON・設定からOFF切替可） */
   multiFingerTapUndo?: boolean;
 }
 
@@ -95,7 +95,7 @@ export class CanvasInputController {
     this.callbacks = callbacks;
     this.stylusOnly = options.stylusOnly ?? true;
     this.panMode = options.panMode ?? false;
-    this.multiFingerTapUndo = options.multiFingerTapUndo ?? false;
+    this.multiFingerTapUndo = options.multiFingerTapUndo ?? true;
 
     this.updateCursor();
     this.bindEvents();
@@ -336,7 +336,7 @@ export class CanvasInputController {
     if (e.pointerType === 'touch' && this.touchPointers.has(e.pointerId)) {
       const local = this.getLocalPoint(e.clientX, e.clientY);
       const startPos = this.tapStartPositions.get(e.pointerId);
-      if (startPos && Math.hypot(local.x - startPos.x, local.y - startPos.y) > 12) {
+      if (startPos && Math.hypot(local.x - startPos.x, local.y - startPos.y) > 24) {
         this.tapGestureMoved = true;
       }
       const tracked = this.touchPointers.get(e.pointerId);
@@ -396,13 +396,13 @@ export class CanvasInputController {
     if (e.pointerType === 'touch') {
       this.touchPointers.delete(e.pointerId);
 
-      // 全指が離れたタイミングで 2本指/3本指タップ判定（設定ON時のみ）
+      // 全指が離れたタイミングで 2本指/3本指シングルタップ判定（Procreate風の軽快な反応）
       if (
         !cancelled &&
         this.multiFingerTapUndo &&
         this.touchPointers.size === 0 &&
         !this.tapGestureMoved &&
-        Date.now() - this.tapGestureStartTime <= 280
+        Date.now() - this.tapGestureStartTime <= 350
       ) {
         if (this.tapGestureMaxFingers === 2) {
           this.callbacks.onTwoFingerTap?.();
