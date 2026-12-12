@@ -345,12 +345,15 @@ export class CanvasView {
           class="hidden pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-500/15"
         ></div>
 
-        <!-- 常に上端固定：フル幅スリムヘッダー（ソリッド背景でくっきり鮮明表示） -->
+        <!-- iPadOS 26 / Safari 26 Liquid Glass の上端ぼかし抑止ガード -->
+        <div class="ios-top-blur-guard" aria-hidden="true"></div>
+
+        <!-- 常に上端固定：position:fixed で Safari に固定ヘッダーと正しく認識させる -->
         <nav
           data-nav-pill
           aria-label="ノートナビゲーション"
-          class="no-touch-zoom absolute top-0 left-0 right-0 z-20 border-b flex items-center justify-between gap-2 px-3"
-          style="padding-top: env(safe-area-inset-top, 0px); min-height: calc(44px + env(safe-area-inset-top, 0px)); background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
+          class="no-touch-zoom fixed top-0 left-0 right-0 z-20 border-b flex items-center justify-between gap-2 px-3"
+          style="min-height: 44px; background-color: var(--cn-surface-solid); border-color: var(--cn-border);"
         ></nav>
 
         <!-- 4辺可動フローティング描画ツールバー（ソリッド背景・内容幅ぴったり） -->

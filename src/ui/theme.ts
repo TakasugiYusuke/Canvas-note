@@ -187,7 +187,9 @@ export function applyThemeVars(target: HTMLElement, theme: BackgroundTheme): voi
   target.style.setProperty('--cn-active-text', tokens.uiActiveText);
   target.style.setProperty('--cn-accent', tokens.accent);
 
-  // iPadOS Safari のステータスバー背景色をテーマと同期（OS側の余計なすりガラス合成を防ぐ）
+  // iPadOS Safari のステータスバー背景色・ルート背景色をテーマと同期
+  document.documentElement.style.backgroundColor = tokens.uiSurfaceSolid;
+  document.body.style.backgroundColor = tokens.uiSurfaceSolid;
   const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (themeMeta) {
     themeMeta.content = tokens.uiSurfaceSolid;
