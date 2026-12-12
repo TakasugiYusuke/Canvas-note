@@ -237,9 +237,17 @@ export class HomeView {
     });
   }
 
+  private buildDefaultNotebookTitle(): string {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}/${m}/${d} ノート`;
+  }
+
   private openCreateModal(): void {
     this.isCreateModalOpen = true;
-    this.draftTitle = '';
+    this.draftTitle = this.buildDefaultNotebookTitle();
     this.draftMode = 'paged';
     this.draftTheme = 'white';
     this.draftPattern = 'grid';
@@ -247,8 +255,6 @@ export class HomeView {
     this.draftCoverColor = COVER_COLORS[0].value;
     this.draftCoverPattern = 'band';
     this.render();
-    const input = this.container.querySelector<HTMLInputElement>('[data-draft-title]');
-    input?.focus();
   }
 
   private closeCreateModal(): void {
