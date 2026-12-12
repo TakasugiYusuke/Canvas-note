@@ -16,6 +16,10 @@ export interface CanvasInputCallbacks {
   onStrokeMove: (points: StrokePoint[]) => void;
   onStrokeEnd: () => void;
   onStrokeCancel: () => void;
+  /** 2本指タップUndo（設定ON時のみ発火） */
+  onTwoFingerTap?: () => void;
+  /** 3本指タップRedo（設定ON時のみ発火） */
+  onThreeFingerTap?: () => void;
 }
 
 export interface CanvasInputOptions {
@@ -23,6 +27,8 @@ export interface CanvasInputOptions {
   stylusOnly?: boolean;
   /** 手のひら（移動）モード */
   panMode?: boolean;
+  /** 2本指/3本指タップのUndo/Redo（Task 4 決定 3: B — 初期OFF） */
+  multiFingerTapUndo?: boolean;
 }
 
 interface TrackedPointer {
@@ -52,6 +58,7 @@ export class CanvasInputController {
   private readonly callbacks: CanvasInputCallbacks;
   private stylusOnly: boolean;
   private panMode: boolean;
+  private multiFingerTapUndo: boolean;
 
   private drawingPointerId: number | null = null;
   private activePenPointerId: number | null = null;
@@ -71,6 +78,12 @@ export class CanvasInputController {
   private pinchStartRotation = 0;
   private pinchRotationUnlocked = false;
 
+  // 2本指/3本指タップ判定用（設定ON時のみ）
+  private tapGestureStartTime = 0;
+  private tapGestureMaxFingers = 0;
+  private tapGestureMoved = false;
+  private readonly tapStartPositions = new Map<number, Point2D>();
+
   private wheelCommitTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -82,6 +95,7 @@ export class CanvasInputController {
     this.callbacks = callbacks;
     this.stylusOnly = options.stylusOnly ?? true;
     this.panMode = options.panMode ?? false;
+    this.multiFingerTapUndo = options.multiFingerTapUndo ?? false;
 
     this.updateCursor();
     this.bindEvents();
@@ -102,6 +116,10 @@ export class CanvasInputController {
 
   public isPanMode(): boolean {
     return this.panMode;
+  }
+
+  public setMultiFingerTapUndo(enabled: boolean): void {
+    this.multiFingerTapUndo = enabled;
   }
 
   public destroy(): void {
@@ -274,6 +292,17 @@ export class CanvasInputController {
         pointerType: e.pointerType,
       });
 
+      if (this.touchPointers.size === 1) {
+        this.tapGestureStartTime = Date.now();
+        this.tapGestureMaxFingers = 1;
+        this.tapGestureMoved = false;
+        this.tapStartPositions.clear();
+      }
+      this.tapStartPositions.set(e.pointerId, { x: local.x, y: local.y });
+      if (this.touchPointers.size > this.tapGestureMaxFingers) {
+        this.tapGestureMaxFingers = this.touchPointers.size;
+      }
+
       // 2本指タッチ → 吸い付くパン＆ズーム＆自由回転へ即座に移行
       if (this.touchPointers.size >= 2) {
         if (this.drawingPointerId !== null) {
@@ -306,6 +335,10 @@ export class CanvasInputController {
     // 2本指ピンチズーム＆パン＆回転
     if (e.pointerType === 'touch' && this.touchPointers.has(e.pointerId)) {
       const local = this.getLocalPoint(e.clientX, e.clientY);
+      const startPos = this.tapStartPositions.get(e.pointerId);
+      if (startPos && Math.hypot(local.x - startPos.x, local.y - startPos.y) > 12) {
+        this.tapGestureMoved = true;
+      }
       const tracked = this.touchPointers.get(e.pointerId);
       if (tracked) {
         tracked.x = local.x;
@@ -362,6 +395,21 @@ export class CanvasInputController {
 
     if (e.pointerType === 'touch') {
       this.touchPointers.delete(e.pointerId);
+
+      // 全指が離れたタイミングで 2本指/3本指タップ判定（設定ON時のみ）
+      if (
+        !cancelled &&
+        this.multiFingerTapUndo &&
+        this.touchPointers.size === 0 &&
+        !this.tapGestureMoved &&
+        Date.now() - this.tapGestureStartTime <= 280
+      ) {
+        if (this.tapGestureMaxFingers === 2) {
+          this.callbacks.onTwoFingerTap?.();
+        } else if (this.tapGestureMaxFingers >= 3) {
+          this.callbacks.onThreeFingerTap?.();
+        }
+      }
 
       if (this.isPinching && this.touchPointers.size < 2) {
         this.isPinching = false;

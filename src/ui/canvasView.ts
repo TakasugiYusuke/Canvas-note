@@ -1,11 +1,29 @@
-import { createCenteredCamera, resetRotationAtCenter } from '../engine/camera';
+import {
+  createCenteredCamera,
+  resetRotationAtCenter,
+  worldToScreen,
+  type Point2D,
+} from '../engine/camera';
 import { CanvasInputController } from '../engine/input';
-import { CanvasRenderer } from '../engine/renderer';
+import { CanvasRenderer, type LiveOverlay } from '../engine/renderer';
 import { getPenDefinition, PEN_LIST } from '../pens/registry';
 import { clampStrength, StrokeStabilizer } from '../pens/stabilizer';
+import { PixelEraserSession } from '../tools/eraser';
+import { HistoryManager } from '../tools/history';
+import {
+  buildReplaceCommandForIds,
+  computeSelectionBounds,
+  deleteSelectedStrokes,
+  duplicateSelectedStrokes,
+  recolorSelectedStrokes,
+  scaleSelectedStrokes,
+  selectStrokesInLasso,
+  translateSelectedStrokes,
+} from '../tools/lasso';
 import {
   computeStrokeBBox,
   generateId,
+  type BBox,
   type BackgroundPattern,
   type BackgroundTheme,
   type BuiltinPenId,
@@ -22,10 +40,14 @@ export interface CanvasViewCallbacks {
 }
 
 export type DockEdge = 'top' | 'bottom' | 'left' | 'right';
-type PopoverKind = 'none' | 'pen' | 'bg';
+type ToolMode = 'pen' | 'eraser' | 'lasso' | 'hand';
+type PopoverKind = 'none' | 'pen' | 'eraser' | 'bg';
+type LassoInteraction = 'none' | 'drawing' | 'moving' | 'scaling';
 
 const STORAGE_DOCK_KEY = 'canvasnote:toolbarDock';
 const STORAGE_STABILIZER_KEY = 'canvasnote:stabilizerStrength';
+const STORAGE_ERASER_RADIUS_KEY = 'canvasnote:eraserRadius';
+const STORAGE_MULTITAP_KEY = 'canvasnote:multiFingerTapUndo';
 
 const PEN_COLORS = [
   { id: 'black', label: '黒', value: '#111827' },
@@ -60,9 +82,7 @@ function escapeHtml(text: string): string {
 function loadSavedDock(): DockEdge {
   try {
     const raw = localStorage.getItem(STORAGE_DOCK_KEY);
-    if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') {
-      return raw;
-    }
+    if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') return raw;
   } catch {
     // ignore
   }
@@ -72,20 +92,40 @@ function loadSavedDock(): DockEdge {
 function loadSavedStabilizer(): number {
   try {
     const raw = localStorage.getItem(STORAGE_STABILIZER_KEY);
-    if (raw !== null) {
-      return clampStrength(Number(raw));
-    }
+    if (raw !== null) return clampStrength(Number(raw));
   } catch {
     // ignore
   }
   return 50;
 }
 
+function loadSavedEraserRadius(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_ERASER_RADIUS_KEY);
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return Math.min(50, Math.max(6, Math.round(n)));
+    }
+  } catch {
+    // ignore
+  }
+  return 16;
+}
+
+function loadSavedMultiTap(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_MULTITAP_KEY) === 'true';
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 /**
- * キャンバス画面UIシェル
- * - 4辺可動ツールバー（上・下・左・右ドラッグドック、縦横レイアウト自動切替）
- * - ツールバーからワンタップで開けるペン＆手ブレ補正ポップオーバー（0%〜90%）
- * - 描画ロジックは持たず、CanvasRenderer / CanvasInputController / StrokeStabilizer へ橋渡し
+ * キャンバス画面UIシェル（Task 2〜4 統合）
+ * - 4辺可動ツールバー（上・下・左・右ドラッグドック、縦横自動切替、Safari誤ズーム抑止）
+ * - ペン（手ブレ補正 0%〜90%）/ ピクセル消しゴム / 投げ縄選択 / 手のひら移動
+ * - 本格 Undo / Redo 履歴スタック（最大50回、キーボード＋ボタン＋任意2本指/3本指タップ）
  */
 export class CanvasView {
   private readonly container: HTMLElement;
@@ -95,16 +135,32 @@ export class CanvasView {
   private camera: CameraState;
   private activeStroke: Stroke | null = null;
 
+  private toolMode: ToolMode = 'pen';
   private penId: BuiltinPenId = 'millipen';
   private penColor: string = PEN_COLORS[0].value;
   private penWidth = 3;
   private penOpacity = 1;
+  private eraserRadius: number = loadSavedEraserRadius();
+
   private readonly stabilizer: StrokeStabilizer;
+  private readonly history = new HistoryManager();
+  private readonly eraserSession = new PixelEraserSession();
+
+  // 消しゴムカーソル表示位置
+  private eraserCursor: { x: number; y: number; radius: number } | null = null;
+
+  // 投げ縄選択状態
+  private lassoInteraction: LassoInteraction = 'none';
+  private lassoPath: Point2D[] = [];
+  private selectedStrokeIds = new Set<string>();
+  private lassoDragStart: Point2D | null = null;
+  private lassoBeforeStrokes: Stroke[] | null = null;
+  private lassoInitialBounds: BBox | null = null;
 
   /** スタイラス専用モード（初期ON：ペンで描画、指でパン＆ピンチ） */
   private stylusOnly = true;
-  /** 手のひら（移動）ツールモード */
-  private panMode = false;
+  /** 2本指/3本指タップUndo/Redo（Task 4 決定 3: B — 初期OFF） */
+  private multiFingerTapUndo = loadSavedMultiTap();
   /** 4辺ドック位置 */
   private dockEdge: DockEdge = loadSavedDock();
   /** 開いているポップオーバー */
@@ -121,6 +177,7 @@ export class CanvasView {
   private liveCanvas!: HTMLCanvasElement;
   private toolbarEl!: HTMLElement;
   private popoverEl!: HTMLElement;
+  private selectionBarEl!: HTMLElement;
   private dockGuideEl!: HTMLElement;
   private zoomLabelEl: HTMLElement | null = null;
   private rotationBtnEl: HTMLButtonElement | null = null;
@@ -170,6 +227,31 @@ export class CanvasView {
     return this.dockEdge === 'left' || this.dockEdge === 'right';
   }
 
+  private buildCurrentOverlay(): LiveOverlay | null {
+    const selectionBounds =
+      this.selectedStrokeIds.size > 0
+        ? computeSelectionBounds(this.getActivePage().strokes, this.selectedStrokeIds)
+        : null;
+    const hasLasso = this.lassoPath.length > 1;
+    const hasEraser = this.eraserCursor !== null;
+
+    if (!selectionBounds && !hasLasso && !hasEraser) return null;
+    return {
+      eraserCursor: this.eraserCursor,
+      lassoPath: hasLasso ? this.lassoPath : null,
+      selectionBounds,
+    };
+  }
+
+  private renderLiveNow(): void {
+    this.renderer.requestLiveRender(
+      this.activeStroke,
+      this.notebook.background,
+      this.camera,
+      this.buildCurrentOverlay(),
+    );
+  }
+
   private mountDom(): void {
     this.container.innerHTML = `
       <div class="relative w-full h-full overflow-hidden no-touch-zoom" data-canvas-root style="background-color: var(--cn-canvas-bg); color: var(--cn-text);">
@@ -192,10 +274,17 @@ export class CanvasView {
           style="background-color: var(--cn-surface); border-color: var(--cn-border);"
         ></header>
 
-        <!-- ポップオーバー（ペン＆手ブレ補正 / 用紙設定） -->
+        <!-- ポップオーバー（ペン＆手ブレ補正 / 消しゴムサイズ / 用紙設定） -->
         <div
           data-popover
           class="hidden cn-popover no-touch-zoom absolute z-30 w-72 rounded-2xl border p-4 shadow-xl space-y-4"
+          style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
+        ></div>
+
+        <!-- 投げ縄選択フローティングアクションバー -->
+        <div
+          data-selection-bar
+          class="hidden cn-popover no-touch-zoom absolute z-30 rounded-xl border px-2 py-1.5 shadow-lg flex items-center gap-1.5"
           style="background-color: var(--cn-surface-solid); border-color: var(--cn-border); color: var(--cn-text);"
         ></div>
       </div>
@@ -207,11 +296,12 @@ export class CanvasView {
     this.liveCanvas = this.container.querySelector<HTMLCanvasElement>('[data-live-canvas]')!;
     this.toolbarEl = this.container.querySelector<HTMLElement>('[data-toolbar]')!;
     this.popoverEl = this.container.querySelector<HTMLElement>('[data-popover]')!;
+    this.selectionBarEl = this.container.querySelector<HTMLElement>('[data-selection-bar]')!;
     this.dockGuideEl = this.container.querySelector<HTMLElement>('[data-dock-guide]')!;
 
-    // ツールバー・ポップオーバー上の Safari ピンチ誤ズーム抑止
+    // UI上の Safari ピンチ誤ズーム抑止
     const prevent = (e: Event) => e.preventDefault();
-    for (const el of [this.toolbarEl, this.popoverEl]) {
+    for (const el of [this.toolbarEl, this.popoverEl, this.selectionBarEl]) {
       el.addEventListener('gesturestart', prevent, { passive: false });
       el.addEventListener('gesturechange', prevent, { passive: false });
     }
@@ -219,6 +309,7 @@ export class CanvasView {
     applyThemeVars(this.rootEl, this.notebook.background.theme);
     this.renderToolbar();
     this.renderPopover();
+    this.renderSelectionBar();
   }
 
   private initEngine(): void {
@@ -251,11 +342,8 @@ export class CanvasView {
             this.notebook.background,
             this.camera,
           );
-          this.renderer.requestLiveRender(
-            this.activeStroke,
-            this.notebook.background,
-            this.camera,
-          );
+          this.renderLiveNow();
+          this.renderSelectionBar();
         }
       }
     });
@@ -273,13 +361,8 @@ export class CanvasView {
             this.notebook.background,
             this.camera,
           );
-          if (this.activeStroke) {
-            this.renderer.requestLiveRender(
-              this.activeStroke,
-              this.notebook.background,
-              this.camera,
-            );
-          }
+          this.renderLiveNow();
+          this.renderSelectionBar();
         },
         onCameraCommit: (nextCamera) => {
           this.commitPageUpdate((p) => ({
@@ -287,75 +370,394 @@ export class CanvasView {
             camera: { ...nextCamera },
           }));
         },
-        onStrokeStart: (point) => {
-          if (this.activePopover !== 'none') {
-            this.activePopover = 'none';
-            this.renderPopover();
-          }
-          const now = Date.now();
-          const initialPoints = this.stabilizer.begin(point);
-          this.activeStroke = {
-            id: generateId('stroke'),
-            penId: this.penId,
-            color: this.penColor,
-            width: this.penWidth,
-            opacity: this.penOpacity,
-            points: initialPoints,
-            bbox: computeStrokeBBox(initialPoints, this.penWidth),
-            createdAt: now,
-            updatedAt: now,
-          };
-          this.renderer.requestLiveRender(
-            this.activeStroke,
-            this.notebook.background,
-            this.camera,
-          );
-        },
-        onStrokeMove: (points) => {
-          if (!this.activeStroke || points.length === 0) return;
-          const livePoints = this.stabilizer.push(points);
-          this.activeStroke.points = livePoints;
-          this.renderer.requestLiveRender(
-            this.activeStroke,
-            this.notebook.background,
-            this.camera,
-          );
-        },
-        onStrokeEnd: () => {
-          if (!this.activeStroke) return;
-          const finalPoints = this.stabilizer.finish();
-          const completed: Stroke = {
-            ...this.activeStroke,
-            points: finalPoints.length > 0 ? finalPoints : this.activeStroke.points,
-            bbox: computeStrokeBBox(
-              finalPoints.length > 0 ? finalPoints : this.activeStroke.points,
-              this.activeStroke.width,
-            ),
-            updatedAt: Date.now(),
-          };
-          this.activeStroke = null;
-          this.renderer.requestLiveRender(null, this.notebook.background, this.camera);
-
-          this.commitPageUpdate((p) => ({
-            ...p,
-            strokes: [...p.strokes, completed],
-            updatedAt: Date.now(),
-          }));
-          this.renderer.requestStaticRender(
-            this.getActivePage(),
-            this.notebook.background,
-            this.camera,
-          );
-        },
-        onStrokeCancel: () => {
-          if (!this.activeStroke) return;
-          this.stabilizer.reset();
-          this.activeStroke = null;
-          this.renderer.requestLiveRender(null, this.notebook.background, this.camera);
-        },
+        onStrokeStart: (point) => this.handleToolPointerStart(point),
+        onStrokeMove: (points) => this.handleToolPointerMove(points),
+        onStrokeEnd: () => this.handleToolPointerEnd(),
+        onStrokeCancel: () => this.handleToolPointerCancel(),
+        onTwoFingerTap: () => this.handleUndo(),
+        onThreeFingerTap: () => this.handleRedo(),
       },
-      { stylusOnly: this.stylusOnly, panMode: this.panMode },
+      {
+        stylusOnly: this.stylusOnly,
+        panMode: this.toolMode === 'hand',
+        multiFingerTapUndo: this.multiFingerTapUndo,
+      },
     );
+  }
+
+  // ---- ツール別のポインタ処理ディスパッチ ----
+
+  private handleToolPointerStart(point: { x: number; y: number; pressure: number; timestamp: number }): void {
+    if (this.activePopover !== 'none') {
+      this.activePopover = 'none';
+      this.renderToolbar();
+      this.renderPopover();
+    }
+
+    if (this.toolMode === 'pen') {
+      this.clearSelection();
+      const now = Date.now();
+      const initialPoints = this.stabilizer.begin(point);
+      this.activeStroke = {
+        id: generateId('stroke'),
+        penId: this.penId,
+        color: this.penColor,
+        width: this.penWidth,
+        opacity: this.penOpacity,
+        points: initialPoints,
+        bbox: computeStrokeBBox(initialPoints, this.penWidth),
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.renderLiveNow();
+      return;
+    }
+
+    if (this.toolMode === 'eraser') {
+      this.clearSelection();
+      const worldRadius = this.eraserRadius / Math.max(0.2, this.camera.zoom);
+      this.eraserCursor = { x: point.x, y: point.y, radius: worldRadius };
+      const page = this.getActivePage();
+      this.eraserSession.begin(page.strokes, point);
+      const res = this.eraserSession.eraseTo(page.strokes, point, worldRadius);
+      if (res.changed) {
+        this.updatePageStrokesSilent(res.strokes);
+        this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      }
+      this.renderLiveNow();
+      return;
+    }
+
+    if (this.toolMode === 'lasso') {
+      this.handleLassoStart(point);
+    }
+  }
+
+  private handleToolPointerMove(points: { x: number; y: number; pressure: number; timestamp: number }[]): void {
+    if (points.length === 0) return;
+
+    if (this.toolMode === 'pen') {
+      if (!this.activeStroke) return;
+      this.activeStroke.points = this.stabilizer.push(points);
+      this.renderLiveNow();
+      return;
+    }
+
+    if (this.toolMode === 'eraser') {
+      const worldRadius = this.eraserRadius / Math.max(0.2, this.camera.zoom);
+      let currentStrokes = this.getActivePage().strokes;
+      let anyChanged = false;
+      for (const pt of points) {
+        const res = this.eraserSession.eraseTo(currentStrokes, pt, worldRadius);
+        if (res.changed) {
+          currentStrokes = res.strokes;
+          anyChanged = true;
+        }
+      }
+      const last = points[points.length - 1];
+      this.eraserCursor = { x: last.x, y: last.y, radius: worldRadius };
+      if (anyChanged) {
+        this.updatePageStrokesSilent(currentStrokes);
+        this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      }
+      this.renderLiveNow();
+      return;
+    }
+
+    if (this.toolMode === 'lasso') {
+      this.handleLassoMove(points);
+    }
+  }
+
+  private handleToolPointerEnd(): void {
+    if (this.toolMode === 'pen') {
+      if (!this.activeStroke) return;
+      const finalPoints = this.stabilizer.finish();
+      const pts = finalPoints.length > 0 ? finalPoints : this.activeStroke.points;
+      const completed: Stroke = {
+        ...this.activeStroke,
+        points: pts,
+        bbox: computeStrokeBBox(pts, this.activeStroke.width),
+        updatedAt: Date.now(),
+      };
+      this.activeStroke = null;
+      this.renderLiveNow();
+
+      this.history.push({ type: 'add', stroke: completed });
+      this.commitPageUpdate((p) => ({
+        ...p,
+        strokes: [...p.strokes, completed],
+        updatedAt: Date.now(),
+      }));
+      this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      this.renderToolbar();
+      return;
+    }
+
+    if (this.toolMode === 'eraser') {
+      this.eraserCursor = null;
+      this.renderLiveNow();
+      const cmd = this.eraserSession.finish(this.getActivePage().strokes);
+      if (cmd) {
+        this.history.push(cmd);
+        this.callbacks.onNotebookChange(this.notebook);
+        this.renderToolbar();
+      }
+      return;
+    }
+
+    if (this.toolMode === 'lasso') {
+      this.handleLassoEnd();
+    }
+  }
+
+  private handleToolPointerCancel(): void {
+    if (this.toolMode === 'pen') {
+      this.stabilizer.reset();
+      this.activeStroke = null;
+      this.renderLiveNow();
+      return;
+    }
+    if (this.toolMode === 'eraser') {
+      this.eraserCursor = null;
+      this.eraserSession.cancel();
+      this.renderLiveNow();
+      return;
+    }
+    if (this.toolMode === 'lasso') {
+      if (this.lassoBeforeStrokes) {
+        this.updatePageStrokesSilent(this.lassoBeforeStrokes);
+        this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      }
+      this.lassoBeforeStrokes = null;
+      this.lassoInteraction = 'none';
+      this.lassoPath = [];
+      this.renderLiveNow();
+      this.renderSelectionBar();
+    }
+  }
+
+  // ---- 投げ縄選択ロジック ----
+
+  private handleLassoStart(point: Point2D): void {
+    const page = this.getActivePage();
+    if (this.selectedStrokeIds.size > 0) {
+      const bounds = computeSelectionBounds(page.strokes, this.selectedStrokeIds);
+      if (bounds) {
+        const invZoom = 1 / Math.max(0.1, this.camera.zoom);
+        const pad = 8 * invZoom;
+        const hx = bounds.maxX + pad;
+        const hy = bounds.maxY + pad;
+        const handleHitR = 20 * invZoom;
+
+        // 1. 右下の拡縮ハンドルを掴んだか
+        if (Math.hypot(point.x - hx, point.y - hy) <= handleHitR) {
+          this.lassoInteraction = 'scaling';
+          this.lassoDragStart = point;
+          this.lassoBeforeStrokes = page.strokes;
+          this.lassoInitialBounds = bounds;
+          this.selectionBarEl.classList.add('hidden');
+          return;
+        }
+
+        // 2. 選択枠の内側を掴んだか（移動）
+        if (
+          point.x >= bounds.minX - pad &&
+          point.x <= bounds.maxX + pad &&
+          point.y >= bounds.minY - pad &&
+          point.y <= bounds.maxY + pad
+        ) {
+          this.lassoInteraction = 'moving';
+          this.lassoDragStart = point;
+          this.lassoBeforeStrokes = page.strokes;
+          this.lassoInitialBounds = bounds;
+          this.selectionBarEl.classList.add('hidden');
+          return;
+        }
+      }
+    }
+
+    // 3. 新規投げ縄を描き始める
+    this.selectedStrokeIds.clear();
+    this.lassoInteraction = 'drawing';
+    this.lassoPath = [{ x: point.x, y: point.y }];
+    this.renderSelectionBar();
+    this.renderLiveNow();
+  }
+
+  private handleLassoMove(points: Point2D[]): void {
+    const last = points[points.length - 1];
+
+    if (this.lassoInteraction === 'drawing') {
+      for (const pt of points) {
+        const prev = this.lassoPath[this.lassoPath.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 3 / Math.max(0.2, this.camera.zoom)) {
+          this.lassoPath.push({ x: pt.x, y: pt.y });
+        }
+      }
+      this.renderLiveNow();
+      return;
+    }
+
+    if (this.lassoInteraction === 'moving' && this.lassoDragStart && this.lassoBeforeStrokes) {
+      const dx = last.x - this.lassoDragStart.x;
+      const dy = last.y - this.lassoDragStart.y;
+      const preview = translateSelectedStrokes(
+        this.lassoBeforeStrokes,
+        this.selectedStrokeIds,
+        dx,
+        dy,
+      );
+      this.updatePageStrokesSilent(preview);
+      this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      this.renderLiveNow();
+      return;
+    }
+
+    if (
+      this.lassoInteraction === 'scaling' &&
+      this.lassoDragStart &&
+      this.lassoBeforeStrokes &&
+      this.lassoInitialBounds
+    ) {
+      const b = this.lassoInitialBounds;
+      const origin = { x: b.minX, y: b.minY };
+      const origW = Math.max(12, b.maxX - b.minX);
+      const origH = Math.max(12, b.maxY - b.minY);
+      const newW = Math.max(12, last.x - origin.x);
+      const newH = Math.max(12, last.y - origin.y);
+      // 縦横比を維持した自然な拡縮
+      const scale = Math.min(8, Math.max(0.15, Math.max(newW / origW, newH / origH)));
+
+      const preview = scaleSelectedStrokes(
+        this.lassoBeforeStrokes,
+        this.selectedStrokeIds,
+        origin,
+        scale,
+        scale,
+      );
+      this.updatePageStrokesSilent(preview);
+      this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+      this.renderLiveNow();
+    }
+  }
+
+  private handleLassoEnd(): void {
+    if (this.lassoInteraction === 'drawing') {
+      const ids = selectStrokesInLasso(this.getActivePage().strokes, this.lassoPath);
+      this.lassoPath = [];
+      this.lassoInteraction = 'none';
+      this.selectedStrokeIds = new Set(ids);
+      this.renderLiveNow();
+      this.renderSelectionBar();
+      return;
+    }
+
+    if (
+      (this.lassoInteraction === 'moving' || this.lassoInteraction === 'scaling') &&
+      this.lassoBeforeStrokes
+    ) {
+      const { strokes, nextSelectedIds, command } = buildReplaceCommandForIds(
+        this.lassoBeforeStrokes,
+        this.getActivePage().strokes,
+        this.selectedStrokeIds,
+      );
+      this.lassoBeforeStrokes = null;
+      this.lassoDragStart = null;
+      this.lassoInitialBounds = null;
+      this.lassoInteraction = 'none';
+
+      if (command) {
+        this.selectedStrokeIds = new Set(nextSelectedIds);
+        this.history.push(command);
+        this.commitPageUpdate((p) => ({
+          ...p,
+          strokes,
+          updatedAt: Date.now(),
+        }));
+        this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+        this.renderToolbar();
+      }
+      this.renderLiveNow();
+      this.renderSelectionBar();
+    }
+  }
+
+  private clearSelection(): void {
+    if (this.selectedStrokeIds.size === 0 && this.lassoPath.length === 0) return;
+    this.selectedStrokeIds.clear();
+    this.lassoPath = [];
+    this.lassoInteraction = 'none';
+    this.renderSelectionBar();
+    this.renderLiveNow();
+  }
+
+  private handleDuplicateSelection(): void {
+    const res = duplicateSelectedStrokes(this.getActivePage().strokes, this.selectedStrokeIds);
+    if (!res.command) return;
+    this.history.push(res.command);
+    this.selectedStrokeIds = new Set(res.duplicatedIds);
+    this.commitPageUpdate((p) => ({ ...p, strokes: res.strokes, updatedAt: Date.now() }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderLiveNow();
+    this.renderSelectionBar();
+    this.renderToolbar();
+  }
+
+  private handleRecolorSelection(color: string): void {
+    const res = recolorSelectedStrokes(this.getActivePage().strokes, this.selectedStrokeIds, color);
+    if (!res.command) return;
+    this.history.push(res.command);
+    if (res.command.type === 'replace') {
+      this.selectedStrokeIds = new Set(res.command.added.map((s) => s.id));
+    }
+    this.commitPageUpdate((p) => ({ ...p, strokes: res.strokes, updatedAt: Date.now() }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderLiveNow();
+    this.renderSelectionBar();
+    this.renderToolbar();
+  }
+
+  private handleDeleteSelection(): void {
+    const res = deleteSelectedStrokes(this.getActivePage().strokes, this.selectedStrokeIds);
+    if (!res.command) return;
+    this.history.push(res.command);
+    this.selectedStrokeIds.clear();
+    this.commitPageUpdate((p) => ({ ...p, strokes: res.strokes, updatedAt: Date.now() }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderLiveNow();
+    this.renderSelectionBar();
+    this.renderToolbar();
+  }
+
+  // ---- Undo / Redo ----
+
+  private handleUndo(): void {
+    const next = this.history.undo(this.getActivePage().strokes);
+    if (!next) return;
+    this.clearSelection();
+    this.commitPageUpdate((p) => ({ ...p, strokes: next, updatedAt: Date.now() }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.renderToolbar();
+  }
+
+  private handleRedo(): void {
+    const next = this.history.redo(this.getActivePage().strokes);
+    if (!next) return;
+    this.clearSelection();
+    this.commitPageUpdate((p) => ({ ...p, strokes: next, updatedAt: Date.now() }));
+    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderer.flush();
+    this.renderToolbar();
+  }
+
+  private updatePageStrokesSilent(strokes: Stroke[]): void {
+    const activeId = this.getActivePage().id;
+    this.notebook = {
+      ...this.notebook,
+      pages: this.notebook.pages.map((p) => (p.id === activeId ? { ...p, strokes } : p)),
+    };
   }
 
   private commitPageUpdate(updater: (page: Page) => Page): void {
@@ -368,42 +770,64 @@ export class CanvasView {
     this.callbacks.onNotebookChange(this.notebook);
   }
 
-  private handleUndoLastStroke(): void {
-    const page = this.getActivePage();
-    if (page.strokes.length === 0) return;
-    this.commitPageUpdate((p) => ({
-      ...p,
-      strokes: p.strokes.slice(0, -1),
-      updatedAt: Date.now(),
-    }));
-    this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+  private setToolMode(mode: ToolMode): void {
+    if (this.toolMode !== mode) {
+      if (mode !== 'lasso') this.clearSelection();
+      this.toolMode = mode;
+      this.input?.setPanMode(mode === 'hand');
+    }
+    this.renderToolbar();
   }
 
   private readonly handleGlobalKeyDown = (e: KeyboardEvent): void => {
     const activeEl = document.activeElement;
     if (activeEl && activeEl.tagName.toLowerCase() === 'input') return;
 
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
-      this.handleUndoLastStroke();
+      if (e.shiftKey) {
+        this.handleRedo();
+      } else {
+        this.handleUndo();
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      this.handleRedo();
+      return;
+    }
+
+    if ((e.key === 'Delete' || e.key === 'Backspace') && this.selectedStrokeIds.size > 0) {
+      e.preventDefault();
+      this.handleDeleteSelection();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      this.clearSelection();
+      if (this.activePopover !== 'none') {
+        this.activePopover = 'none';
+        this.renderToolbar();
+        this.renderPopover();
+      }
       return;
     }
 
     if (!e.metaKey && !e.ctrlKey && !e.altKey) {
       const key = e.key.toLowerCase();
-      if (key === 'h') {
-        this.panMode = !this.panMode;
-        this.input.setPanMode(this.panMode);
-        this.renderToolbar();
-      } else if (key === 'r') {
-        this.handleResetRotation();
-      } else if (key === '0') {
-        this.handleResetView();
-      }
+      if (key === 'p') this.setToolMode('pen');
+      else if (key === 'e') this.setToolMode('eraser');
+      else if (key === 'l') this.setToolMode('lasso');
+      else if (key === 'h') this.setToolMode(this.toolMode === 'hand' ? 'pen' : 'hand');
+      else if (key === 'r') this.handleResetRotation();
+      else if (key === '0') this.handleResetView();
     }
   };
 
-  /** ツールバーの位置クラスをドック辺（上・下・左・右）に応じて設定 */
+  // ---- レイアウト配置 ----
+
   private applyToolbarPosition(): void {
     const el = this.toolbarEl;
     el.style.top = '';
@@ -432,7 +856,6 @@ export class CanvasView {
     }
   }
 
-  /** ポップオーバーの位置をドック辺の内側に合わせて配置 */
   private applyPopoverPosition(): void {
     const el = this.popoverEl;
     el.style.top = '';
@@ -458,19 +881,95 @@ export class CanvasView {
     }
   }
 
+  private renderSelectionBar(): void {
+    const el = this.selectionBarEl;
+    if (this.selectedStrokeIds.size === 0 || this.lassoInteraction === 'moving' || this.lassoInteraction === 'scaling') {
+      el.classList.add('hidden');
+      return;
+    }
+
+    const bounds = computeSelectionBounds(this.getActivePage().strokes, this.selectedStrokeIds);
+    if (!bounds) {
+      el.classList.add('hidden');
+      return;
+    }
+
+    const topCenter = worldToScreen(this.camera, (bounds.minX + bounds.maxX) * 0.5, bounds.minY);
+    const rect = this.stageEl.getBoundingClientRect();
+    const clampedX = Math.min(Math.max(150, topCenter.x), Math.max(150, rect.width - 150));
+    const clampedY = Math.min(Math.max(76, topCenter.y - 52), Math.max(76, rect.height - 72));
+
+    el.style.left = `${clampedX}px`;
+    el.style.top = `${clampedY}px`;
+    el.style.transform = 'translateX(-50%)';
+    el.classList.remove('hidden');
+
+    const theme = this.notebook.background.theme;
+    const colorDots = PEN_COLORS.map((c) => {
+      const displayColor = resolveInkColor(c.value, theme);
+      return `
+        <button
+          type="button"
+          data-sel-color="${c.value}"
+          title="選択を${c.label}に変更"
+          aria-label="選択を${c.label}に変更"
+          class="cn-btn w-5 h-5 rounded-full hover:scale-110"
+          style="background-color: ${displayColor}; border: 1.5px solid var(--cn-border);"
+        ></button>
+      `;
+    }).join('');
+
+    el.innerHTML = `
+      <button
+        type="button"
+        data-sel-duplicate
+        class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium hover:opacity-80"
+        style="color: var(--cn-text);"
+      >複製</button>
+      <div class="w-px h-4" style="background-color: var(--cn-border);"></div>
+      <div class="flex items-center gap-1 px-0.5">${colorDots}</div>
+      <div class="w-px h-4" style="background-color: var(--cn-border);"></div>
+      <button
+        type="button"
+        data-sel-delete
+        class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium text-red-500 hover:bg-red-500/10"
+      >削除</button>
+    `;
+
+    el.querySelector('[data-sel-duplicate]')?.addEventListener('click', () =>
+      this.handleDuplicateSelection(),
+    );
+    el.querySelector('[data-sel-delete]')?.addEventListener('click', () =>
+      this.handleDeleteSelection(),
+    );
+    el.querySelectorAll<HTMLButtonElement>('[data-sel-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const color = btn.dataset.selColor;
+        if (color) this.handleRecolorSelection(color);
+      });
+    });
+  }
+
   private renderToolbar(): void {
     this.applyToolbarPosition();
     const vertical = this.isVerticalDock();
     const theme = this.notebook.background.theme;
     const activePen = getPenDefinition(this.penId);
     const stabVal = this.stabilizer.getStrength();
+    const canUndo = this.history.canUndo();
+    const canRedo = this.history.canRedo();
 
     const divider = vertical
       ? '<div class="w-6 h-px shrink-0" style="background-color: var(--cn-border);"></div>'
       : '<div class="w-px h-5 shrink-0" style="background-color: var(--cn-border);"></div>';
 
+    const toolBtnStyle = (active: boolean) =>
+      active
+        ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
+        : 'color: var(--cn-text-muted);';
+
     const swatches = PEN_COLORS.map((c) => {
-      const selected = !this.panMode && this.penColor === c.value;
+      const selected = this.toolMode === 'pen' && this.penColor === c.value;
       const displayColor = resolveInkColor(c.value, theme);
       return `
         <button
@@ -535,12 +1034,12 @@ export class CanvasView {
                   data-title-input
                   value="${escapeHtml(this.notebook.title)}"
                   aria-label="ノートタイトル"
-                  class="min-w-0 w-28 sm:w-44 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
+                  class="min-w-0 w-24 sm:w-36 bg-transparent text-sm font-medium px-1.5 py-1 rounded-lg focus:outline-none truncate"
                   style="color: var(--cn-text);"
                 />
                 <span
                   data-save-label
-                  class="hidden lg:inline-block shrink-0 text-xs tabular-nums"
+                  class="hidden xl:inline-block shrink-0 text-xs tabular-nums"
                   style="color: var(--cn-text-muted);"
                 ></span>
               `
@@ -549,23 +1048,47 @@ export class CanvasView {
 
         ${divider}
 
-        <!-- ペン / 手のひら + ペン設定（手ブレ補正） + 色スウォッチ + 1画戻す -->
+        <!-- 4ツール（ペン / ピクセル消しゴム / 投げ縄 / 手のひら）+ 補正 + 色 + Undo/Redo -->
         <div class="flex ${vertical ? 'flex-col items-center gap-2' : 'items-center gap-1.5 sm:gap-2 shrink-0'}">
           <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1">
             <button
               type="button"
               data-tool-mode="pen"
-              title="ペンで描く"
-              aria-label="ペンで描く"
+              title="ペンで描く (P)"
+              aria-label="ペン"
               class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${
-                !this.panMode
-                  ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
-                  : 'color: var(--cn-text-muted);'
-              }"
+              style="${toolBtnStyle(this.toolMode === 'pen')}"
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 ${activePen.iconSvg}
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              data-tool-mode="eraser"
+              title="ピクセル消しゴム（再タップでサイズ調整 / E）"
+              aria-label="ピクセル消しゴム"
+              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+              style="${toolBtnStyle(this.toolMode === 'eraser')}"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 20H7L3 16c-.6-.6-.6-1.5 0-2.1l10-10c.6-.6 1.5-.6 2.1 0l6 6c.6.6.6 1.5 0 2.1L13 20"></path>
+                <path d="M6 11l7 7"></path>
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              data-tool-mode="lasso"
+              title="投げ縄選択（囲んで移動・拡縮・複製・色変更・削除 / L）"
+              aria-label="投げ縄選択"
+              class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
+              style="${toolBtnStyle(this.toolMode === 'lasso')}"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.5" aria-hidden="true">
+                <ellipse cx="12" cy="11" rx="8" ry="6"></ellipse>
+                <path d="M9 17c-1 2.5 1 4 3 4" stroke-dasharray="none"></path>
               </svg>
             </button>
 
@@ -575,11 +1098,7 @@ export class CanvasView {
               title="手のひら（キャンバスを自由に移動 / H / Space）"
               aria-label="手のひら移動"
               class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center"
-              style="${
-                this.panMode
-                  ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text);'
-                  : 'color: var(--cn-text-muted);'
-              }"
+              style="${toolBtnStyle(this.toolMode === 'hand')}"
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"></path>
@@ -590,7 +1109,7 @@ export class CanvasView {
             </button>
           </div>
 
-          <!-- ペン種・太さ・手ブレ補正ボタン（ワンタップで開く） -->
+          <!-- ペン種・太さ・手ブレ補正ボタン -->
           <button
             type="button"
             data-toggle-popover="pen"
@@ -613,30 +1132,48 @@ export class CanvasView {
 
           <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-1.5">${swatches}</div>
 
-          <button
-            type="button"
-            data-undo-stroke
-            title="1画戻す (Ctrl+Z)"
-            aria-label="1画戻す"
-            class="cn-btn w-9 h-9 rounded-xl flex items-center justify-center hover:opacity-80"
-            style="color: var(--cn-text);"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="9 14 4 9 9 4"></polyline>
-              <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
-            </svg>
-          </button>
+          <!-- Undo / Redo -->
+          <div class="flex ${vertical ? 'flex-col' : 'flex-row'} items-center gap-0.5">
+            <button
+              type="button"
+              data-undo
+              ${canUndo ? '' : 'disabled'}
+              title="元に戻す (Ctrl+Z)"
+              aria-label="元に戻す"
+              class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center ${canUndo ? 'hover:opacity-80' : 'opacity-35 cursor-not-allowed'}"
+              style="color: var(--cn-text);"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 14 4 9 9 4"></polyline>
+                <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+              </svg>
+            </button>
+            <button
+              type="button"
+              data-redo
+              ${canRedo ? '' : 'disabled'}
+              title="やり直す (Ctrl+Shift+Z)"
+              aria-label="やり直す"
+              class="cn-btn w-8 h-8 rounded-lg flex items-center justify-center ${canRedo ? 'hover:opacity-80' : 'opacity-35 cursor-not-allowed'}"
+              style="color: var(--cn-text);"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 14 20 9 15 4"></polyline>
+                <path d="M4 20v-7a4 4 0 0 1 4-4h12"></path>
+              </svg>
+            </button>
+          </div>
         </div>
 
         ${divider}
 
-        <!-- 用紙設定 + スタイラス専用 + 回転/ズーム -->
+        <!-- 用紙・設定 + スタイラス専用 + 回転/ズーム -->
         <div class="flex ${vertical ? 'flex-col items-center gap-1.5' : 'items-center gap-1 sm:gap-1.5 shrink-0'}">
           <button
             type="button"
             data-toggle-popover="bg"
-            title="用紙テーマ・罫線"
-            aria-label="用紙テーマ・罫線"
+            title="用紙テーマ・罫線・ジェスチャー設定"
+            aria-label="用紙テーマ・罫線・設定"
             class="cn-btn ${vertical ? 'w-9 h-9 justify-center' : 'h-9 px-2.5 gap-1.5'} rounded-xl flex items-center text-sm font-medium"
             style="${
               this.activePopover === 'bg'
@@ -669,7 +1206,7 @@ export class CanvasView {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
             </svg>
-            ${vertical ? '' : `<span class="hidden md:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
+            ${vertical ? '' : `<span class="hidden lg:inline">${this.stylusOnly ? 'ペン専用' : '指も描画'}</span>`}
           </button>
 
           <button
@@ -718,7 +1255,6 @@ export class CanvasView {
           <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
         </div>
 
-        <!-- ペン種（PEN_REGISTRY） -->
         <div class="space-y-1.5">
           <div class="text-xs font-medium" style="color: var(--cn-text-muted);">ペン種</div>
           <div class="grid grid-cols-2 gap-1.5">
@@ -743,7 +1279,6 @@ export class CanvasView {
           </div>
         </div>
 
-        <!-- 手ブレ補正スライダー（0%〜90%） -->
         <div class="space-y-2">
           <div class="flex items-center justify-between text-sm">
             <label for="stabilizer-slider" class="font-medium">手ブレ補正</label>
@@ -767,7 +1302,6 @@ export class CanvasView {
           </div>
         </div>
 
-        <!-- 線の太さスライダー -->
         <div class="space-y-2">
           <div class="flex items-center justify-between text-sm">
             <label for="width-slider" class="font-medium">太さ</label>
@@ -786,7 +1320,6 @@ export class CanvasView {
           />
         </div>
 
-        <!-- カスタムカラー -->
         <div class="flex items-center justify-between pt-1">
           <span class="text-sm font-medium">自由カラー</span>
           <input
@@ -798,17 +1331,52 @@ export class CanvasView {
           />
         </div>
       `;
-
       this.bindPenPopoverEvents();
       return;
     }
 
-    // 背景設定ポップオーバー
+    if (this.activePopover === 'eraser') {
+      el.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-semibold">ピクセル消しゴム</span>
+          <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-sm">
+            <label for="eraser-size-slider" class="font-medium">消しゴムサイズ</label>
+            <span data-eraser-size-value class="font-semibold tabular-nums" style="color: var(--cn-accent);">${this.eraserRadius * 2}px</span>
+          </div>
+          <input
+            id="eraser-size-slider"
+            type="range"
+            min="6"
+            max="50"
+            step="2"
+            value="${this.eraserRadius}"
+            data-eraser-size-slider
+            style="touch-action: pan-x; accent-color: var(--cn-accent);"
+            class="w-full h-2 rounded-lg cursor-pointer"
+          />
+          <div class="flex items-center justify-center py-2">
+            <span
+              data-eraser-preview
+              class="rounded-full border-2 inline-block"
+              style="width: ${Math.min(56, this.eraserRadius * 2)}px; height: ${Math.min(56, this.eraserRadius * 2)}px; border-color: var(--cn-text-muted);"
+            ></span>
+          </div>
+        </div>
+      `;
+      this.bindEraserPopoverEvents();
+      return;
+    }
+
+    // 背景・ジェスチャー設定ポップオーバー
     const currentTheme = this.notebook.background.theme;
     const currentPattern = this.notebook.background.pattern;
     el.innerHTML = `
       <div class="flex items-center justify-between">
-        <span class="text-sm font-semibold">用紙・罫線</span>
+        <span class="text-sm font-semibold">用紙・設定</span>
         <button type="button" data-close-popover aria-label="閉じる" class="cn-btn w-7 h-7 rounded-lg flex items-center justify-center" style="color: var(--cn-text-muted);">✕</button>
       </div>
 
@@ -855,6 +1423,25 @@ export class CanvasView {
           }).join('')}
         </div>
       </div>
+
+      <div class="pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--cn-border);">
+        <div class="text-xs">
+          <div class="font-medium">2本指/3本指タップで戻す</div>
+          <div style="color: var(--cn-text-muted);">誤爆防止のため初期OFF</div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked="${this.multiFingerTapUndo}"
+          data-toggle-multitap
+          class="cn-btn px-2.5 py-1 rounded-lg text-xs font-medium border"
+          style="${
+            this.multiFingerTapUndo
+              ? 'background-color: var(--cn-active-bg); color: var(--cn-active-text); border-color: transparent;'
+              : 'background-color: transparent; color: var(--cn-text-muted); border-color: var(--cn-border);'
+          }"
+        >${this.multiFingerTapUndo ? 'ON' : 'OFF'}</button>
+      </div>
     `;
 
     this.bindBgPopoverEvents();
@@ -879,23 +1466,33 @@ export class CanvasView {
 
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-tool-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.panMode = btn.dataset.toolMode === 'hand';
-        this.input?.setPanMode(this.panMode);
-        this.renderToolbar();
+        const nextMode = btn.dataset.toolMode as ToolMode;
+        // 消しゴムが既に選択中なら再タップでサイズポップオーバーを開閉
+        if (nextMode === 'eraser' && this.toolMode === 'eraser') {
+          this.activePopover = this.activePopover === 'eraser' ? 'none' : 'eraser';
+          this.renderToolbar();
+          this.renderPopover();
+          return;
+        }
+        this.activePopover = 'none';
+        this.renderPopover();
+        this.setToolMode(nextMode);
       });
     });
 
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-pen-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.penColor = btn.dataset.penColor || PEN_COLORS[0].value;
-        this.panMode = false;
-        this.input?.setPanMode(false);
-        this.renderToolbar();
+        this.setToolMode('pen');
       });
     });
 
-    const undoBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-undo-stroke]');
-    undoBtn?.addEventListener('click', () => this.handleUndoLastStroke());
+    this.toolbarEl.querySelector<HTMLButtonElement>('[data-undo]')?.addEventListener('click', () =>
+      this.handleUndo(),
+    );
+    this.toolbarEl.querySelector<HTMLButtonElement>('[data-redo]')?.addEventListener('click', () =>
+      this.handleRedo(),
+    );
 
     this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-toggle-popover]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -906,24 +1503,22 @@ export class CanvasView {
       });
     });
 
-    const toggleStylusBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-toggle-stylus]');
-    toggleStylusBtn?.addEventListener('click', () => {
+    this.toolbarEl.querySelector<HTMLButtonElement>('[data-toggle-stylus]')?.addEventListener('click', () => {
       this.stylusOnly = !this.stylusOnly;
       this.input?.setStylusOnly(this.stylusOnly);
       this.renderToolbar();
     });
 
-    const resetRotationBtn =
-      this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]');
-    resetRotationBtn?.addEventListener('click', () => this.handleResetRotation());
-
-    const resetZoomBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-zoom]');
-    resetZoomBtn?.addEventListener('click', () => this.handleResetView());
+    this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-rotation]')?.addEventListener('click', () =>
+      this.handleResetRotation(),
+    );
+    this.toolbarEl.querySelector<HTMLButtonElement>('[data-reset-zoom]')?.addEventListener('click', () =>
+      this.handleResetView(),
+    );
   }
 
   private bindPenPopoverEvents(): void {
-    const closeBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]');
-    closeBtn?.addEventListener('click', () => {
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
       this.activePopover = 'none';
       this.renderToolbar();
       this.renderPopover();
@@ -936,9 +1531,7 @@ export class CanvasView {
         this.penId = def.id;
         this.penWidth = def.defaultWidth;
         this.penOpacity = def.defaultOpacity;
-        this.panMode = false;
-        this.input?.setPanMode(false);
-        this.renderToolbar();
+        this.setToolMode('pen');
         this.renderPopover();
       });
     });
@@ -967,15 +1560,38 @@ export class CanvasView {
     const colorInput = this.popoverEl.querySelector<HTMLInputElement>('[data-custom-color]');
     colorInput?.addEventListener('input', () => {
       this.penColor = colorInput.value;
-      this.panMode = false;
-      this.input?.setPanMode(false);
+      this.setToolMode('pen');
+    });
+  }
+
+  private bindEraserPopoverEvents(): void {
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
+      this.activePopover = 'none';
       this.renderToolbar();
+      this.renderPopover();
+    });
+
+    const slider = this.popoverEl.querySelector<HTMLInputElement>('[data-eraser-size-slider]');
+    const label = this.popoverEl.querySelector<HTMLElement>('[data-eraser-size-value]');
+    const preview = this.popoverEl.querySelector<HTMLElement>('[data-eraser-preview]');
+    slider?.addEventListener('input', () => {
+      this.eraserRadius = Number(slider.value);
+      if (label) label.textContent = `${this.eraserRadius * 2}px`;
+      if (preview) {
+        const d = Math.min(56, this.eraserRadius * 2);
+        preview.style.width = `${d}px`;
+        preview.style.height = `${d}px`;
+      }
+      try {
+        localStorage.setItem(STORAGE_ERASER_RADIUS_KEY, String(this.eraserRadius));
+      } catch {
+        // ignore
+      }
     });
   }
 
   private bindBgPopoverEvents(): void {
-    const closeBtn = this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]');
-    closeBtn?.addEventListener('click', () => {
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-close-popover]')?.addEventListener('click', () => {
       this.activePopover = 'none';
       this.renderToolbar();
       this.renderPopover();
@@ -992,6 +1608,7 @@ export class CanvasView {
         applyThemeVars(this.rootEl, nextTheme);
         this.renderToolbar();
         this.renderPopover();
+        this.renderSelectionBar();
         this.renderer.requestStaticRender(
           this.getActivePage(),
           this.notebook.background,
@@ -1017,6 +1634,17 @@ export class CanvasView {
         );
         this.callbacks.onNotebookChange(this.notebook);
       });
+    });
+
+    this.popoverEl.querySelector<HTMLButtonElement>('[data-toggle-multitap]')?.addEventListener('click', () => {
+      this.multiFingerTapUndo = !this.multiFingerTapUndo;
+      this.input?.setMultiFingerTapUndo(this.multiFingerTapUndo);
+      try {
+        localStorage.setItem(STORAGE_MULTITAP_KEY, String(this.multiFingerTapUndo));
+      } catch {
+        // ignore
+      }
+      this.renderPopover();
     });
   }
 
@@ -1148,6 +1776,7 @@ export class CanvasView {
     this.camera = resetRotationAtCenter(this.camera, rect.width, rect.height);
     this.updateZoomLabel();
     this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderSelectionBar();
     this.commitPageUpdate((p) => ({ ...p, camera: { ...this.camera } }));
   }
 
@@ -1156,6 +1785,7 @@ export class CanvasView {
     this.camera = createCenteredCamera(this.getActivePage(), rect.width, rect.height);
     this.updateZoomLabel();
     this.renderer.requestStaticRender(this.getActivePage(), this.notebook.background, this.camera);
+    this.renderSelectionBar();
     this.commitPageUpdate((p) => ({ ...p, camera: { ...this.camera } }));
   }
 }

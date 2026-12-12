@@ -1,6 +1,7 @@
 import { getPenDefinition } from '../pens/registry';
 import type {
   Asset,
+  BBox,
   BackgroundSettings,
   BackgroundTheme,
   CameraState,
@@ -8,12 +9,19 @@ import type {
   Stroke,
 } from '../types/note';
 import { getThemeTokens } from '../ui/theme';
-import { bboxIntersects, getViewportWorldBounds } from './camera';
+import { bboxIntersects, getViewportWorldBounds, type Point2D } from './camera';
 
 export interface RenderStats {
   totalStrokes: number;
   renderedStrokes: number;
   culledStrokes: number;
+}
+
+/** ライブ層に重ねて描く編集用オーバーレイ（消しゴム円・投げ縄パス・選択枠＆拡縮ハンドル） */
+export interface LiveOverlay {
+  eraserCursor?: { x: number; y: number; radius: number } | null;
+  lassoPath?: Point2D[] | null;
+  selectionBounds?: BBox | null;
 }
 
 /**
@@ -39,6 +47,7 @@ export class CanvasRenderer {
   private pendingBackground: BackgroundSettings | null = null;
   private pendingCamera: CameraState | null = null;
   private pendingLiveStroke: Stroke | null = null;
+  private pendingOverlay: LiveOverlay | null = null;
 
   private readonly imageCache = new Map<string, HTMLImageElement>();
   public lastStats: RenderStats = { totalStrokes: 0, renderedStrokes: 0, culledStrokes: 0 };
@@ -95,13 +104,15 @@ export class CanvasRenderer {
     this.ensureFrameScheduled();
   }
 
-  /** ライブ層（現在描画中の1ストロークのみ）の再描画を予約する */
+  /** ライブ層（現在描画中の1ストローク＋編集オーバーレイ）の再描画を予約する */
   public requestLiveRender(
     activeStroke: Stroke | null,
     background: BackgroundSettings,
     camera: CameraState,
+    overlay: LiveOverlay | null = null,
   ): void {
     this.pendingLiveStroke = activeStroke;
+    this.pendingOverlay = overlay;
     this.pendingBackground = background;
     this.pendingCamera = camera;
     this.liveDirty = true;
@@ -145,6 +156,7 @@ export class CanvasRenderer {
       this.liveDirty = false;
       this.drawLiveLayer(
         this.pendingLiveStroke,
+        this.pendingOverlay,
         this.pendingBackground.theme,
         this.pendingCamera,
       );
@@ -248,6 +260,7 @@ export class CanvasRenderer {
 
   private drawLiveLayer(
     activeStroke: Stroke | null,
+    overlay: LiveOverlay | null,
     theme: BackgroundTheme,
     camera: CameraState,
   ): void {
@@ -256,12 +269,98 @@ export class CanvasRenderer {
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.width, this.height);
 
-    if (activeStroke && activeStroke.points.length > 0) {
+    const hasStroke = Boolean(activeStroke && activeStroke.points.length > 0);
+    const hasOverlay = Boolean(
+      overlay && (overlay.eraserCursor || (overlay.lassoPath && overlay.lassoPath.length > 1) || overlay.selectionBounds),
+    );
+
+    if (hasStroke || hasOverlay) {
       this.applyCameraTransform(ctx, camera);
-      drawStroke(ctx, activeStroke, theme);
+
+      if (activeStroke && activeStroke.points.length > 0) {
+        drawStroke(ctx, activeStroke, theme);
+      }
+
+      if (overlay) {
+        this.drawOverlay(ctx, overlay, theme, camera.zoom);
+      }
     }
 
     ctx.restore();
+  }
+
+  private drawOverlay(
+    ctx: CanvasRenderingContext2D,
+    overlay: LiveOverlay,
+    theme: BackgroundTheme,
+    zoom: number,
+  ): void {
+    const tokens = getThemeTokens(theme);
+    const invZoom = 1 / Math.max(0.05, zoom);
+
+    // 1. 投げ縄パス描画
+    if (overlay.lassoPath && overlay.lassoPath.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = tokens.accent;
+      ctx.fillStyle = tokens.isDark ? 'rgba(96, 165, 250, 0.12)' : 'rgba(37, 99, 235, 0.08)';
+      ctx.lineWidth = 1.6 * invZoom;
+      ctx.setLineDash([6 * invZoom, 5 * invZoom]);
+      ctx.beginPath();
+      ctx.moveTo(overlay.lassoPath[0].x, overlay.lassoPath[0].y);
+      for (let i = 1; i < overlay.lassoPath.length; i++) {
+        ctx.lineTo(overlay.lassoPath[i].x, overlay.lassoPath[i].y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2. 選択枠＆右下拡縮ハンドル描画
+    if (overlay.selectionBounds) {
+      const b = overlay.selectionBounds;
+      const pad = 8 * invZoom;
+      const x = b.minX - pad;
+      const y = b.minY - pad;
+      const w = b.maxX - b.minX + pad * 2;
+      const h = b.maxY - b.minY + pad * 2;
+
+      ctx.save();
+      ctx.strokeStyle = tokens.accent;
+      ctx.fillStyle = tokens.isDark ? 'rgba(96, 165, 250, 0.08)' : 'rgba(37, 99, 235, 0.05)';
+      ctx.lineWidth = 1.5 * invZoom;
+      ctx.setLineDash([6 * invZoom, 4 * invZoom]);
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+
+      // 右下の拡縮ハンドル（丸いノブ）
+      ctx.setLineDash([]);
+      const handleR = 7 * invZoom;
+      const hx = x + w;
+      const hy = y + h;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = tokens.accent;
+      ctx.lineWidth = 2.2 * invZoom;
+      ctx.beginPath();
+      ctx.arc(hx, hy, handleR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3. ピクセル消しゴムカーソル円
+    if (overlay.eraserCursor) {
+      const c = overlay.eraserCursor;
+      ctx.save();
+      ctx.strokeStyle = tokens.isDark ? 'rgba(241, 245, 249, 0.85)' : 'rgba(15, 23, 42, 0.7)';
+      ctx.fillStyle = tokens.isDark ? 'rgba(241, 245, 249, 0.12)' : 'rgba(15, 23, 42, 0.08)';
+      ctx.lineWidth = 1.5 * invZoom;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, c.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   /** ワールド座標空間でパターンを描画（回転・ズーム・パンと完全に連動） */
