@@ -218,7 +218,7 @@ export class CanvasView {
   private toolMode: ToolMode = 'pen';
   private penId: PenId = 'fountain';
   private penColor: string = PEN_COLORS[0].value;
-  private penWidth = 2.6;
+  private penWidth = 1.8;
   private penOpacity = 1;
   private eraserRadius: number = loadSavedEraserRadius();
   private isAddingCustomPen = false;
@@ -2003,9 +2003,9 @@ export class CanvasView {
           <input
             id="width-slider"
             type="range"
-            min="1"
-            max="24"
-            step="0.5"
+            min="0.8"
+            max="20"
+            step="0.2"
             value="${this.penWidth}"
             data-width-slider
             style="touch-action: pan-x; accent-color: var(--cn-accent);"
