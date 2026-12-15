@@ -138,6 +138,7 @@ function computePointRadii(
     tipSharpness: number;
   },
   isLive = false,
+  drawZoom = 1,
 ): Float32Array {
   const n = points.length;
   const radii = new Float32Array(n);
@@ -147,19 +148,21 @@ function computePointRadii(
   const vSens = Math.min(1, Math.max(0, params.velocitySensitivity));
   const taper = Math.min(1, Math.max(0, params.tipSharpness));
 
-  // 1. 累積弧長と局所速度を計算
+  // 1. 累積弧長と局所速度を計算（速度は描画時ズームで画面空間に換算）
+  const zoomScale = Math.max(0.1, drawZoom);
   const cumLen = new Float64Array(n);
   const speeds = new Float32Array(n);
   for (let i = 1; i < n; i++) {
     const seg = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
     cumLen[i] = cumLen[i - 1] + seg;
     const dt = Math.max(2, points[i].timestamp - points[i - 1].timestamp);
-    speeds[i] = Math.min(2.5, seg / dt);
+    speeds[i] = Math.min(3.0, (seg * zoomScale) / dt);
   }
   if (n > 1) speeds[0] = speeds[1];
   const totalLen = cumLen[n - 1];
 
-  // 2. 速度と筆圧に前後対称（ゼロ位相）スムージングを1〜2回かけてノイズだけ除去
+  // 2. 前後対称（ゼロ位相）スムージングで Safari Pointer Events の
+  //    筆圧スパイク／突発的な欠落を吸収する（位相ズレが出ない双方向カーネル）
   const smoothP = new Float32Array(n);
   const smoothV = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -169,16 +172,20 @@ function computePointRadii(
   if (n >= 3) {
     const tmpP = new Float32Array(n);
     const tmpV = new Float32Array(n);
-    for (let pass = 0; pass < 2; pass++) {
-      tmpP[0] = smoothP[0];
-      tmpP[n - 1] = smoothP[n - 1];
+    for (let pass = 0; pass < 6; pass++) {
+      tmpP[0] = smoothP[0] * 0.6 + smoothP[1] * 0.4;
+      tmpP[n - 1] = smoothP[n - 1] * 0.6 + smoothP[n - 2] * 0.4;
+      for (let i = 1; i < n - 1; i++) {
+        tmpP[i] = smoothP[i - 1] * 0.25 + smoothP[i] * 0.5 + smoothP[i + 1] * 0.25;
+      }
+      smoothP.set(tmpP);
+    }
+    for (let pass = 0; pass < 3; pass++) {
       tmpV[0] = smoothV[0];
       tmpV[n - 1] = smoothV[n - 1];
       for (let i = 1; i < n - 1; i++) {
-        tmpP[i] = smoothP[i - 1] * 0.25 + smoothP[i] * 0.5 + smoothP[i + 1] * 0.25;
         tmpV[i] = smoothV[i - 1] * 0.25 + smoothV[i] * 0.5 + smoothV[i + 1] * 0.25;
       }
-      smoothP.set(tmpP);
       smoothV.set(tmpV);
     }
   }
@@ -186,23 +193,23 @@ function computePointRadii(
   // 3. 入り・抜きのテーパー距離（終端筆圧が低い「払い」ほどスッと美しく絞る）
   const endP = smoothP[n - 1];
   const endSpeed = smoothV[n - 1];
-  const isFlick = endP < 0.28 || endSpeed > 0.65;
-  const startTaperLen = Math.min(totalLen * 0.16, Math.max(2.5, baseWidth * (1.2 + taper * 1.4)));
+  const isFlick = (pSens > 0.05 && endP < 0.22) || endSpeed > 1.1;
+  const startTaperLen = Math.min(totalLen * 0.12, Math.max(1.8, baseWidth * (0.9 + taper * 1.0)));
   const endTaperLen = Math.min(
-    totalLen * (isFlick ? 0.36 : 0.2),
-    Math.max(3, baseWidth * (isFlick ? 2.8 + taper * 4.2 : 1.4 + taper * 1.8)),
+    totalLen * (isFlick ? 0.24 : 0.14),
+    Math.max(2.2, baseWidth * (isFlick ? 1.8 + taper * 2.4 : 1.0 + taper * 1.2)),
   );
 
   for (let i = 0; i < n; i++) {
     // 実用筆圧 0.05〜0.75 に心地よく反応するカーブ（p=0.42 でほぼ 1.0x）
-    const pCurve = Math.pow(smoothP[i], 0.72);
-    const pFactor = 1 + (pCurve - 0.53) * (1.15 * pSens);
+    const pCurve = Math.pow(smoothP[i], 0.85);
+    const pFactor = 1 + (pCurve - 0.55) * (0.65 * pSens);
 
     // 速い運筆ほどわずかにシャープに細く、遅い止めほどしっかり濃く
-    const vNorm = Math.min(1, smoothV[i] / 1.4);
-    const vFactor = 1 + (0.08 - vNorm * 0.34) * vSens;
+    const vNorm = Math.min(1, smoothV[i] / 1.8);
+    const vFactor = 1 + (0.06 - vNorm * 0.24) * vSens;
 
-    let mul = Math.max(0.32, Math.min(1.42, pFactor * vFactor));
+    let mul = Math.max(0.68, Math.min(1.22, pFactor * vFactor));
 
     // 距離ベースの滑らかな入り・抜きテーパー
     if (taper > 0.01 && totalLen > baseWidth * 0.8) {
@@ -212,14 +219,14 @@ function computePointRadii(
       if (startTaperLen > 0.2 && distStart < startTaperLen) {
         const u = distStart / startTaperLen;
         const ease = u * (2 - u);
-        const minStart = 1 - 0.42 * taper;
+        const minStart = 1 - 0.28 * taper;
         mul *= minStart + (1 - minStart) * ease;
       }
 
       if (!isLive && endTaperLen > 0.2 && distEnd < endTaperLen) {
         const u = distEnd / endTaperLen;
         const ease = Math.sqrt(u); // 払いの先端に向かって綺麗に先細る
-        const minEnd = isFlick ? Math.max(0.14, 0.36 - taper * 0.24) : 1 - 0.32 * taper;
+        const minEnd = isFlick ? Math.max(0.32, 0.55 - taper * 0.28) : 1 - 0.22 * taper;
         mul *= minEnd + (1 - minEnd) * ease;
       }
     }
@@ -261,7 +268,7 @@ function drawSmoothVariableWidth(
     return;
   }
 
-  const radii = computePointRadii(points, stroke.width, params, isLive);
+  const radii = computePointRadii(points, stroke.width, params, isLive, stroke.drawZoom ?? 1);
 
   // 二次ベジェ曲線（中点補間）を適応細分化して滑らかなノード列を構築
   const nodes: RenderNode[] = [{ x: points[0].x, y: points[0].y, r: radii[0] }];
@@ -408,8 +415,8 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     id: 'fountain',
     label: '万年筆',
     baseStyle: 'fountain',
-    // Goodnotes の 0.5mm 相当の細くてキレのある基準幅（細かい漢字が潰れない）
-    defaultWidth: 1.8,
+    // Goodnotes の万年筆相当: 筆圧・速度に緩く反応する制御された線
+    defaultWidth: 1.6,
     defaultOpacity: 1,
     pressureSensitive: true,
     iconSvg: PEN_ICONS.fountain,
@@ -420,9 +427,9 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
         theme,
         {
           baseStyle: 'fountain',
-          pressureSensitivity: 0.78,
-          velocitySensitivity: 0.32,
-          tipSharpness: 0.68,
+          pressureSensitivity: 0.28,
+          velocitySensitivity: 0.35,
+          tipSharpness: 0.42,
         },
         options,
       );
@@ -433,9 +440,10 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     id: 'millipen',
     label: 'ミリペン',
     baseStyle: 'millipen',
-    defaultWidth: 1.8,
+    // Goodnotes のボールペン相当: 筆圧非依存の一定幅でキレのある線
+    defaultWidth: 1.5,
     defaultOpacity: 1,
-    pressureSensitive: true,
+    pressureSensitive: false,
     iconSvg: PEN_ICONS.millipen,
     render(ctx, stroke, theme, options) {
       renderWithProfile(
@@ -444,9 +452,9 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
         theme,
         {
           baseStyle: 'millipen',
-          pressureSensitivity: 0.32,
+          pressureSensitivity: 0,
           velocitySensitivity: 0,
-          tipSharpness: 0.05,
+          tipSharpness: 0,
         },
         options,
       );

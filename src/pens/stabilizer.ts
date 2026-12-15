@@ -256,9 +256,9 @@ export class StrokeStabilizer {
 
 /**
  * 破綻ゼロ＆高品質の「あとから補正」：
- * 1. 40°以上の折れ角（漢字の折れ・ハネ）を事前検出して完全固定（pinned）
- * 2. 非コーナー区間を距離ベース（約 2.0〜3.2px 間隔）でリサンプリングして高周波ノイズを整理
- * 3. 正の重みのみのガウシアン平滑化 [0.25, 0.5, 0.25] を適用（凸包内保証・ループ/飛び出しゼロ）
+ * 1. 弧長 10px の先読みで本物の折れ角（>= 54°）のみを NMS 付きで固定（pinned）
+ * 2. 固定頂点間を等間隔リサンプリングして点密度の偏りを除去
+ * 3. 正の重みのみのガウシアン平滑化 [0.25, 0.5, 0.25] を複数回適用（クランプ付き）
  */
 function applyCleanAfterSmoothing(
   points: StrokePoint[],
@@ -269,25 +269,21 @@ function applyCleanAfterSmoothing(
   const t = strength / 100; // 0..1
   const invZoom = 1 / Math.max(0.1, zoom);
 
-  // 1. 元の点列からコーナー頂点を事前マーク
-  const pinnedRaw = new Uint8Array(n);
-  pinnedRaw[0] = 1;
-  pinnedRaw[n - 1] = 1;
-  const lookWorld = 4.0 * invZoom;
+  // 1. コーナー頂点を事前マーク（狭い窓の手ブレを角と誤認しない）
+  const cumDist = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    cumDist[i] =
+      cumDist[i - 1] +
+      Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  const lookWorld = 10.0 * invZoom;
+  const candidates: Array<{ index: number; cos: number }> = [];
 
   for (let i = 1; i < n - 1; i++) {
     let b = i - 1;
-    let bd = 0;
-    while (b > 0 && bd < lookWorld) {
-      bd += Math.hypot(points[b + 1].x - points[b].x, points[b + 1].y - points[b].y);
-      b--;
-    }
+    while (b > 0 && cumDist[i] - cumDist[b] < lookWorld) b--;
     let f = i + 1;
-    let fd = 0;
-    while (f < n - 1 && fd < lookWorld) {
-      fd += Math.hypot(points[f].x - points[f - 1].x, points[f].y - points[f - 1].y);
-      f++;
-    }
+    while (f < n - 1 && cumDist[f] - cumDist[i] < lookWorld) f++;
     const v1x = points[i].x - points[b].x;
     const v1y = points[i].y - points[b].y;
     const v2x = points[f].x - points[i].x;
@@ -296,38 +292,85 @@ function applyCleanAfterSmoothing(
     const l2 = Math.hypot(v2x, v2y);
     if (l1 > 0.001 && l2 > 0.001) {
       const cosTheta = (v1x * v2x + v1y * v2y) / (l1 * l2);
-      if (cosTheta < 0.72) {
-        pinnedRaw[i] = 1;
+      if (cosTheta < 0.58) {
+        candidates.push({ index: i, cos: cosTheta });
       }
     }
   }
 
-  // 2. コーナー頂点を保持したまま距離ベースで間引き（240Hz の密集ジッターを整理）
-  const spacingWorld = (1.6 + t * 2.0) * invZoom;
-  const simplified: StrokePoint[] = [points[0]];
-  const pinnedList: number[] = [1];
-  let accDist = 0;
-
-  for (let i = 1; i < n; i++) {
-    const prev = points[i - 1];
-    const curr = points[i];
-    accDist += Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    if (pinnedRaw[i] || accDist >= spacingWorld) {
-      simplified.push(curr);
-      pinnedList.push(pinnedRaw[i]);
-      accDist = 0;
+  candidates.sort((a, b) => a.cos - b.cos);
+  const pinnedRaw = new Uint8Array(n);
+  pinnedRaw[0] = 1;
+  pinnedRaw[n - 1] = 1;
+  const nmsWorld = 8.0 * invZoom;
+  const accepted: number[] = [];
+  for (const cand of candidates) {
+    let isolated = true;
+    for (const idx of accepted) {
+      if (Math.abs(cumDist[cand.index] - cumDist[idx]) < nmsWorld) {
+        isolated = false;
+        break;
+      }
+    }
+    if (isolated) {
+      accepted.push(cand.index);
+      pinnedRaw[cand.index] = 1;
     }
   }
 
-  const m = simplified.length;
-  if (m <= 3) return simplified;
+  // 2. 固定頂点間を等間隔にリサンプリング（短区間は内挿で潰さず保持）
+  const spacingWorld = (2.0 + t * 2.4) * invZoom;
+  const resampled: StrokePoint[] = [points[0]];
+  const pinnedList: number[] = [1];
+  const pinnedIdx: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (pinnedRaw[i]) pinnedIdx.push(i);
+  }
+
+  for (let p = 0; p < pinnedIdx.length - 1; p++) {
+    const a = pinnedIdx[p];
+    const b = pinnedIdx[p + 1];
+    const segLen = cumDist[b] - cumDist[a];
+
+    if (b > a + 1 && segLen >= spacingWorld) {
+      const count = Math.max(2, Math.round(segLen / spacingWorld));
+      const step = segLen / count;
+      let cursor = a;
+      for (let k = 1; k < count; k++) {
+        const target = cumDist[a] + step * k;
+        while (cursor < b - 1 && cumDist[cursor + 1] < target) cursor++;
+        const p0 = points[cursor];
+        const p1 = points[cursor + 1];
+        const d0 = cumDist[cursor];
+        const d1 = cumDist[cursor + 1];
+        const frac = d1 > d0 ? (target - d0) / (d1 - d0) : 0;
+        resampled.push({
+          x: p0.x + (p1.x - p0.x) * frac,
+          y: p0.y + (p1.y - p0.y) * frac,
+          pressure: p0.pressure + (p1.pressure - p0.pressure) * frac,
+          timestamp: p0.timestamp + (p1.timestamp - p0.timestamp) * frac,
+        });
+        pinnedList.push(0);
+      }
+    } else if (b > a + 1) {
+      for (let i = a + 1; i < b; i++) {
+        resampled.push(points[i]);
+        pinnedList.push(0);
+      }
+    }
+    resampled.push(points[b]);
+    pinnedList.push(1);
+  }
+
+  const m = resampled.length;
+  if (m <= 3) return resampled;
 
   // 3. 正の重みのガウシアン平滑化（最大移動量クランプ付き）
-  const passes = Math.max(1, Math.round(1 + t * 3));
-  const weight = 0.35 + t * 0.45;
-  const maxShiftWorld = (0.6 + t * 1.4) * invZoom;
+  const passes = Math.max(2, Math.round(3 + t * 9));
+  const weight = 0.5 + t * 0.35;
+  const maxShiftWorld = (1.5 + t * 4.5) * invZoom;
 
-  let current = simplified;
+  let current = resampled;
   for (let pass = 0; pass < passes; pass++) {
     const next: StrokePoint[] = new Array(m);
     next[0] = current[0];
@@ -348,7 +391,7 @@ function applyCleanAfterSmoothing(
       let nx = curr.x + (targetX - curr.x) * weight;
       let ny = curr.y + (targetY - curr.y) * weight;
 
-      const orig = simplified[i];
+      const orig = resampled[i];
       const dOrig = Math.hypot(nx - orig.x, ny - orig.y);
       if (dOrig > maxShiftWorld) {
         const s = maxShiftWorld / dOrig;

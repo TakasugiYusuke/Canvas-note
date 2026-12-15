@@ -133,6 +133,8 @@ export interface Stroke {
   color: string;
   /** 基準線幅（ワールド座標 px） */
   width: number;
+  /** 描画時のカメラズーム（省略時は 1 = 旧ストローク） */
+  drawZoom?: number;
   /** 不透明度（0.0 〜 1.0） */
   opacity: number;
   /** 座標点列 */

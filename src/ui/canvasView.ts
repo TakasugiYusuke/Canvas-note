@@ -929,6 +929,7 @@ export class CanvasView {
         penProfile: penDef.profile ? { ...penDef.profile } : undefined,
         color: this.penColor,
         width: this.penWidth,
+        drawZoom: this.camera.zoom,
         opacity: this.penOpacity,
         points: initialPoints,
         bbox: computeStrokeBBox(initialPoints, this.penWidth),
