@@ -1,5 +1,6 @@
 import { getPenDefinition, type StrokeRenderOptions } from '../pens/registry';
 import {
+  DEFAULT_GRID_SIZE,
   resolvePageBackground,
   type Asset,
   type BBox,
@@ -27,6 +28,10 @@ export interface LiveOverlay {
 
 /** 1フレーム内に連続確定した画を差分追記で処理する上限本数（大量ペースト時はカリング付き全描画へ委ねる） */
 const MAX_INCREMENTAL_APPEND_BATCH = 16;
+/** 画像キャッシュの上限（超過時は最古エントリから追い出す） */
+const MAX_IMAGE_CACHE_SIZE = 120;
+/** 低ズーム時の用紙シャドウぼかし上限（px相当、描画コストの暴走防止） */
+const MAX_PAPER_SHADOW_BLUR = 48;
 
 /**
  * 2枚Canvas分離型描画エンジン（回転・パン・ズーム完全対応）
@@ -56,11 +61,12 @@ export class CanvasRenderer {
   private lastStaticBgKey: string | null = null;
   private lastStaticStrokeCount = 0;
   private lastStaticLastStrokeId: string | null = null;
-  private lastStaticAssetCount = 0;
+  private lastStaticAssetSignature: string | null = null;
   private pendingLiveStroke: Stroke | null = null;
   private pendingOverlay: LiveOverlay | null = null;
 
-  private readonly imageCache = new Map<string, HTMLImageElement>();
+  private destroyed = false;
+  private readonly imageCache = new Map<string, { img: HTMLImageElement; src: string }>();
   public lastStats: RenderStats = { totalStrokes: 0, renderedStrokes: 0, culledStrokes: 0 };
 
   constructor(staticCanvas: HTMLCanvasElement, liveCanvas: HTMLCanvasElement) {
@@ -68,9 +74,9 @@ export class CanvasRenderer {
     this.liveCanvas = liveCanvas;
 
     const sCtx = staticCanvas.getContext('2d', { alpha: false });
-    const lCtx =
-      liveCanvas.getContext('2d', { alpha: true, desynchronized: true }) ??
-      liveCanvas.getContext('2d', { alpha: true });
+    // Android Chromium 系ブラウザでは透過 Canvas（alpha: true）に desynchronized: true を併用すると
+    // 前面が不透明な白になり背面の staticCanvas を覆い隠す既知不具合があるため指定しない
+    const lCtx = liveCanvas.getContext('2d', { alpha: true });
     if (!sCtx || !lCtx) {
       throw new Error('Failed to initialize 2D canvas contexts');
     }
@@ -195,6 +201,7 @@ export class CanvasRenderer {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -246,7 +253,14 @@ export class CanvasRenderer {
     this.lastStaticBgKey = null;
     this.lastStaticStrokeCount = 0;
     this.lastStaticLastStrokeId = null;
-    this.lastStaticAssetCount = 0;
+    this.lastStaticAssetSignature = null;
+  }
+
+  /** 配置アセットの軽量署名（移動・リサイズ・入替で変化する） */
+  private makeAssetSignature(page: Page): string {
+    return page.assets
+      .map((a) => `${a.id}:${a.x}:${a.y}:${a.width}:${a.height}:${a.blobKey ?? ''}:${a.dataUrl?.length ?? 0}`)
+      .join('|');
   }
 
   private makeBackgroundKey(page: Page, background: BackgroundSettings): string {
@@ -265,7 +279,7 @@ export class CanvasRenderer {
     this.lastStaticStrokeCount = page.strokes.length;
     this.lastStaticLastStrokeId =
       page.strokes.length > 0 ? page.strokes[page.strokes.length - 1].id : null;
-    this.lastStaticAssetCount = page.assets.length;
+    this.lastStaticAssetSignature = this.makeAssetSignature(page);
   }
 
   /**
@@ -279,7 +293,8 @@ export class CanvasRenderer {
     camera: CameraState,
   ): boolean {
     if (!this.lastStaticCamera || this.lastStaticPageId !== page.id) return false;
-    if (this.lastStaticAssetCount !== page.assets.length) return false;
+    // 件数だけでなく位置・サイズ・内容が変わったアセットも差分追記を無効化する
+    if (this.lastStaticAssetSignature !== this.makeAssetSignature(page)) return false;
 
     const addedCount = page.strokes.length - this.lastStaticStrokeCount;
     if (addedCount <= 0 || addedCount > MAX_INCREMENTAL_APPEND_BATCH) return false;
@@ -364,8 +379,10 @@ export class CanvasRenderer {
       // ページ型用紙のシャドウと背景
       ctx.save();
       ctx.shadowColor = tokens.isDark ? 'rgba(0, 0, 0, 0.55)' : 'rgba(15, 23, 42, 0.14)';
-      ctx.shadowBlur = 24 / camera.zoom;
-      ctx.shadowOffsetY = 8 / camera.zoom;
+      // 低ズームで 24/zoom が暴走して描画コストが爆発しないよう上限でクランプする
+      const safeZoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : 1e-4;
+      ctx.shadowBlur = Math.min(24 / safeZoom, MAX_PAPER_SHADOW_BLUR);
+      ctx.shadowOffsetY = Math.min(8 / safeZoom, MAX_PAPER_SHADOW_BLUR);
       ctx.fillStyle = tokens.canvasBg;
       ctx.fillRect(0, 0, page.width, page.height);
       ctx.restore();
@@ -379,14 +396,14 @@ export class CanvasRenderer {
       ctx.rect(0, 0, page.width, page.height);
       ctx.clip();
 
-      this.drawWorldPattern(
+      drawWorldPattern(
         ctx,
         effectiveBackground,
-        camera,
+        camera.zoom,
         { minX: 0, minY: 0, maxX: page.width, maxY: page.height },
       );
     } else {
-      this.drawWorldPattern(ctx, effectiveBackground, camera, viewBounds);
+      drawWorldPattern(ctx, effectiveBackground, camera.zoom, viewBounds);
     }
 
     // 配置アセット描画
@@ -529,100 +546,41 @@ export class CanvasRenderer {
     }
   }
 
-  /** ワールド座標空間でパターンを描画（回転・ズーム・パンと完全に連動） */
-  private drawWorldPattern(
-    ctx: CanvasRenderingContext2D,
-    background: BackgroundSettings,
-    camera: CameraState,
-    bounds: { minX: number; minY: number; maxX: number; maxY: number },
-  ): void {
-    if (background.pattern === 'blank') return;
-
-    const tokens = getThemeTokens(background.theme);
-    const baseGrid = Math.max(8, background.gridSize || 32);
-
-    // ズームアウト時に格子が細かくなりすぎないようステップ倍率を自動調整（LOD）
-    let stepMultiplier = 1;
-    while (baseGrid * stepMultiplier * camera.zoom < 14) {
-      stepMultiplier *= 2;
-    }
-    const worldStep = baseGrid * stepMultiplier;
-    const screenStep = worldStep * camera.zoom;
-
-    const startX = Math.floor(bounds.minX / worldStep) * worldStep;
-    const startY = Math.floor(bounds.minY / worldStep) * worldStep;
-    const endX = bounds.maxX + worldStep;
-    const endY = bounds.maxY + worldStep;
-
-    if (background.pattern === 'dot') {
-      const screenRadius = Math.min(2.2, Math.max(0.9, 1.35 * Math.sqrt(camera.zoom)));
-      const worldRadius = screenRadius / camera.zoom;
-      ctx.fillStyle = tokens.patternDot;
-      ctx.beginPath();
-      for (let wx = startX; wx <= endX; wx += worldStep) {
-        for (let wy = startY; wy <= endY; wy += worldStep) {
-          ctx.moveTo(wx + worldRadius, wy);
-          ctx.arc(wx, wy, worldRadius, 0, Math.PI * 2);
-        }
-      }
-      ctx.fill();
-      return;
-    }
-
-    const lineWidth = (screenStep < 20 ? 0.75 : 1) / camera.zoom;
-
-    if (background.pattern === 'ruled') {
-      ctx.strokeStyle = tokens.patternLine;
-      ctx.lineWidth = lineWidth;
-      ctx.beginPath();
-      for (let wy = startY; wy <= endY; wy += worldStep) {
-        ctx.moveTo(bounds.minX, wy);
-        ctx.lineTo(bounds.maxX, wy);
-      }
-      ctx.stroke();
-      return;
-    }
-
-    // grid（方眼：通常線と5マス強調線を分けて描く）
-    const majorEvery = 5;
-    const minorPath = new Path2D();
-    const majorPath = new Path2D();
-
-    for (let wx = startX; wx <= endX; wx += worldStep) {
-      const idx = Math.round(wx / worldStep);
-      const target = idx % majorEvery === 0 ? majorPath : minorPath;
-      target.moveTo(wx, bounds.minY);
-      target.lineTo(wx, bounds.maxY);
-    }
-
-    for (let wy = startY; wy <= endY; wy += worldStep) {
-      const idx = Math.round(wy / worldStep);
-      const target = idx % majorEvery === 0 ? majorPath : minorPath;
-      target.moveTo(bounds.minX, wy);
-      target.lineTo(bounds.maxX, wy);
-    }
-
-    ctx.lineWidth = lineWidth;
-    ctx.strokeStyle = tokens.patternLine;
-    ctx.stroke(minorPath);
-
-    ctx.strokeStyle = tokens.patternMajorLine;
-    ctx.stroke(majorPath);
-  }
-
   private drawAsset(ctx: CanvasRenderingContext2D, asset: Asset): void {
     if (!asset.dataUrl) return;
-    let img = this.imageCache.get(asset.id);
-    if (!img) {
-      img = new Image();
+    let entry = this.imageCache.get(asset.id);
+    // 同一IDでも dataUrl が変わったらキャッシュを張り替える
+    if (entry && entry.src !== asset.dataUrl) {
+      this.imageCache.delete(asset.id);
+      entry = undefined;
+    }
+    if (!entry) {
+      const img = new Image();
+      const src = asset.dataUrl;
       img.onload = () => {
+        if (this.destroyed) return;
         this.invalidateStaticSnapshot();
         this.staticDirty = true;
         this.ensureFrameScheduled();
       };
-      img.src = asset.dataUrl;
-      this.imageCache.set(asset.id, img);
+      img.onerror = () => {
+        if (this.destroyed) return;
+        // 失敗エントリが残り続けると二度と読み直されないため取り除く
+        const current = this.imageCache.get(asset.id);
+        if (current && current.img === img) {
+          this.imageCache.delete(asset.id);
+        }
+      };
+      img.src = src;
+      // 上限超過時は最古エントリを追い出す（Mapは挿入順を保持する）
+      if (this.imageCache.size >= MAX_IMAGE_CACHE_SIZE) {
+        const oldest = this.imageCache.keys().next().value;
+        if (oldest !== undefined) this.imageCache.delete(oldest);
+      }
+      entry = { img, src };
+      this.imageCache.set(asset.id, entry);
     }
+    const img = entry.img;
     if (img.complete && img.naturalWidth > 0) {
       ctx.drawImage(img, asset.x, asset.y, asset.width, asset.height);
     }
@@ -642,4 +600,85 @@ export function drawStroke(
   if (stroke.points.length === 0) return;
   const def = getPenDefinition(stroke.penId, stroke.penProfile);
   def.render(ctx, stroke, theme, options);
+}
+
+/** ワールド座標空間で背景パターン（方眼・ドット・罫線）を描画する（画面描画・画像書き出し共通） */
+export function drawWorldPattern(
+  ctx: CanvasRenderingContext2D,
+  background: BackgroundSettings,
+  zoom: number,
+  bounds: { minX: number; minY: number; maxX: number; maxY: number },
+): void {
+  if (background.pattern === 'blank') return;
+
+  const tokens = getThemeTokens(background.theme);
+  const baseGrid = Math.max(8, background.gridSize || DEFAULT_GRID_SIZE);
+
+  // ズームアウト時に格子が細かくなりすぎないようステップ倍率を自動調整（LOD）
+  let stepMultiplier = 1;
+  while (baseGrid * stepMultiplier * zoom < 10) {
+    stepMultiplier *= 2;
+  }
+  const worldStep = baseGrid * stepMultiplier;
+  const screenStep = worldStep * zoom;
+
+  const startX = Math.floor(bounds.minX / worldStep) * worldStep;
+  const startY = Math.floor(bounds.minY / worldStep) * worldStep;
+  const endX = bounds.maxX + worldStep;
+  const endY = bounds.maxY + worldStep;
+
+  if (background.pattern === 'dot') {
+    const screenRadius = Math.min(2.2, Math.max(0.9, 1.35 * Math.sqrt(zoom)));
+    const worldRadius = screenRadius / zoom;
+    ctx.fillStyle = tokens.patternDot;
+    ctx.beginPath();
+    for (let wx = startX; wx <= endX; wx += worldStep) {
+      for (let wy = startY; wy <= endY; wy += worldStep) {
+        ctx.moveTo(wx + worldRadius, wy);
+        ctx.arc(wx, wy, worldRadius, 0, Math.PI * 2);
+      }
+    }
+    ctx.fill();
+    return;
+  }
+
+  const lineWidth = (screenStep < 20 ? 0.75 : 1) / zoom;
+
+  if (background.pattern === 'ruled') {
+    ctx.strokeStyle = tokens.patternLine;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    for (let wy = startY; wy <= endY; wy += worldStep) {
+      ctx.moveTo(bounds.minX, wy);
+      ctx.lineTo(bounds.maxX, wy);
+    }
+    ctx.stroke();
+    return;
+  }
+
+  // grid（方眼：通常線と5マス強調線を分けて描く）
+  const majorEvery = 5;
+  const minorPath = new Path2D();
+  const majorPath = new Path2D();
+
+  for (let wx = startX; wx <= endX; wx += worldStep) {
+    const idx = Math.round(wx / worldStep);
+    const target = idx % majorEvery === 0 ? majorPath : minorPath;
+    target.moveTo(wx, bounds.minY);
+    target.lineTo(wx, bounds.maxY);
+  }
+
+  for (let wy = startY; wy <= endY; wy += worldStep) {
+    const idx = Math.round(wy / worldStep);
+    const target = idx % majorEvery === 0 ? majorPath : minorPath;
+    target.moveTo(bounds.minX, wy);
+    target.lineTo(bounds.maxX, wy);
+  }
+
+  ctx.lineWidth = lineWidth;
+  ctx.strokeStyle = tokens.patternLine;
+  ctx.stroke(minorPath);
+
+  ctx.strokeStyle = tokens.patternMajorLine;
+  ctx.stroke(majorPath);
 }

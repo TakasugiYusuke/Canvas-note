@@ -45,19 +45,22 @@ export function screenToWorld(camera: CameraState, screenX: number, screenY: num
   const dx = screenX - camera.x;
   const dy = screenY - camera.y;
   const rot = camera.rotation ?? 0;
+  // zoom===0 / 非有限値は Infinity・NaN を生むため安全な最小ズームへフォールバックする
+  const safeZoom =
+    Number.isFinite(camera.zoom) && camera.zoom !== 0 ? camera.zoom : MIN_ZOOM;
 
   if (rot === 0) {
     return {
-      x: dx / camera.zoom,
-      y: dy / camera.zoom,
+      x: dx / safeZoom,
+      y: dy / safeZoom,
     };
   }
 
   const cos = Math.cos(-rot);
   const sin = Math.sin(-rot);
   return {
-    x: (dx * cos - dy * sin) / camera.zoom,
-    y: (dx * sin + dy * cos) / camera.zoom,
+    x: (dx * cos - dy * sin) / safeZoom,
+    y: (dx * sin + dy * cos) / safeZoom,
   };
 }
 
@@ -114,21 +117,8 @@ export function zoomAtPoint(
   screenX: number,
   screenY: number,
 ): CameraState {
-  const clamped = clampZoom(nextZoom);
-  const rot = camera.rotation ?? 0;
   const worldAnchor = screenToWorld(camera, screenX, screenY);
-
-  const cos = Math.cos(rot);
-  const sin = Math.sin(rot);
-  const rx = (worldAnchor.x * cos - worldAnchor.y * sin) * clamped;
-  const ry = (worldAnchor.x * sin + worldAnchor.y * cos) * clamped;
-
-  return {
-    x: screenX - rx,
-    y: screenY - ry,
-    zoom: clamped,
-    rotation: rot,
-  };
+  return transformCameraAtAnchor(worldAnchor, screenX, screenY, nextZoom, camera.rotation ?? 0);
 }
 
 /** 指定スクリーン座標を固定点としてズーム＆回転を同時に適用する（イラストアプリ風2本指操作用） */
@@ -176,23 +166,33 @@ export function panBy(camera: CameraState, deltaX: number, deltaY: number): Came
   };
 }
 
+/** ページ中央揃え時の画面端パディング（CSS px） */
+const CENTERED_CAMERA_PADDING_PX = 48;
+/** ページ中央揃え時に用紙上端が寄る最小オフセット（CSS px、ツールバー等の回避用） */
+const CENTERED_CAMERA_MIN_TOP_PX = 76;
+/** 極小ビューポートでも割算が破綻しないための最小ビューポート/余白（px） */
+const MIN_VIEWPORT_PX = 1;
+
 /** ページ種別に応じた初期カメラ（100%表示またはページ中央揃え、回転0°）を算出する */
 export function createCenteredCamera(
   page: Page,
   viewportWidth: number,
   viewportHeight: number,
 ): CameraState {
+  const safeWidth = Math.max(MIN_VIEWPORT_PX, Number.isFinite(viewportWidth) ? viewportWidth : MIN_VIEWPORT_PX);
+  const safeHeight = Math.max(
+    MIN_VIEWPORT_PX,
+    Number.isFinite(viewportHeight) ? viewportHeight : MIN_VIEWPORT_PX,
+  );
   if (page.sizePreset !== 'infinite' && page.width && page.height) {
-    const padding = 48;
-    const fitZoom = Math.min(
-      1,
-      (viewportWidth - padding * 2) / page.width,
-      (viewportHeight - padding * 2) / page.height,
-    );
+    const padding = CENTERED_CAMERA_PADDING_PX;
+    const availableWidth = Math.max(MIN_VIEWPORT_PX, safeWidth - padding * 2);
+    const availableHeight = Math.max(MIN_VIEWPORT_PX, safeHeight - padding * 2);
+    const fitZoom = Math.min(1, availableWidth / page.width, availableHeight / page.height);
     const zoom = clampZoom(fitZoom);
     return {
-      x: (viewportWidth - page.width * zoom) / 2,
-      y: Math.max(76, (viewportHeight - page.height * zoom) / 2),
+      x: (safeWidth - page.width * zoom) / 2,
+      y: Math.max(CENTERED_CAMERA_MIN_TOP_PX, (safeHeight - page.height * zoom) / 2),
       zoom,
       rotation: 0,
     };

@@ -13,20 +13,25 @@ import {
   saveFolder,
   saveNotebook,
   toggleNotebookFavorite,
+  updateNotebook,
   updateNotebookCover,
 } from './storage/db';
 import { SyncEngine, type SyncStateSnapshot } from './sync/syncEngine';
-import type {
-  BackgroundSettings,
-  Folder,
-  Notebook,
-  NotebookCover,
-  NotebookMode,
-  PageOrientation,
-  PageSizePreset,
+import { normalizeRoomCode, RealtimeClient } from './realtime/realtimeClient';
+import {
+  createEmptyNotebook,
+  DEFAULT_GRID_SIZE,
+  type BackgroundSettings,
+  type Folder,
+  type Notebook,
+  type NotebookCover,
+  type NotebookMode,
+  type PageOrientation,
+  type PageSizePreset,
 } from './types/note';
 import { CanvasView } from './ui/canvasView';
 import { HomeView, type HomeSyncBadge } from './ui/home';
+import { RealtimeModal } from './ui/realtimeModal';
 import { SyncModal } from './ui/syncModal';
 
 /**
@@ -39,14 +44,22 @@ const root = document.getElementById('app');
 if (!root) {
   throw new Error('#app element not found');
 }
+const appRoot: HTMLElement = root;
 
 // 同期モーダル用ホスト（HomeView の再描画に巻き込まれないよう独立マウント）
 const syncModalHost = document.createElement('div');
 syncModalHost.className = 'hidden';
 document.body.appendChild(syncModalHost);
 
+// リアルタイム参加モーダル用ホスト（ホーム画面にモーダルHTMLを持たせないため独立マウント）
+const realtimeModalHost = document.createElement('div');
+realtimeModalHost.className = 'hidden';
+document.body.appendChild(realtimeModalHost);
+
 let activeHomeView: HomeView | null = null;
 let activeCanvasView: CanvasView | null = null;
+// 高速な連打ナビゲーションで古い画面が後からマウントされるのを防ぐ世代カウンタ
+let navGeneration = 0;
 
 function toSyncBadge(snapshot: SyncStateSnapshot): HomeSyncBadge {
   switch (snapshot.status) {
@@ -71,17 +84,17 @@ const syncEngine = new SyncEngine({
     syncModal.updateSnapshot(snapshot);
   },
   onDataChanged: () => {
-    void refreshHomeData();
+    void refreshHomeData().catch((err) => console.error('[CanvasNote]', err));
   },
 });
 
 const syncModal = new SyncModal(syncModalHost, syncEngine.getSnapshot(), {
   onClose: () => syncModal.close(),
   onConnectAndSync: () => {
-    void syncEngine.connectAndSync();
+    void syncEngine.connectAndSync().catch((err) => console.error('[CanvasNote]', err));
   },
   onSyncNow: () => {
-    void syncEngine.syncNow({ interactive: true });
+    void syncEngine.syncNow({ interactive: true }).catch((err) => console.error('[CanvasNote]', err));
   },
   onDisconnect: () => {
     syncEngine.disconnect();
@@ -90,9 +103,37 @@ const syncModal = new SyncModal(syncModalHost, syncEngine.getSnapshot(), {
     syncEngine.setAutoSyncEnabled(enabled);
   },
   onBackupRestored: () => {
-    void refreshHomeData();
+    void refreshHomeData().catch((err) => console.error('[CanvasNote]', err));
   },
 });
+
+const realtimeJoinModal = new RealtimeModal(realtimeModalHost, {
+  onJoin: (roomCode) => joinRealtimeRoom(roomCode),
+});
+
+function openJoinRealtimeModal(initialCode?: string): void {
+  realtimeJoinModal.openJoinModal({ initialCode });
+}
+
+/** ゲスト参加フロー：存在・空き枠を確認し、一時ノートでキャンバスを開く（保存は昇格操作まで行わない）。 */
+async function joinRealtimeRoom(rawCode: string): Promise<void> {
+  const code = normalizeRoomCode(rawCode);
+  const client = new RealtimeClient();
+  const status = await client.checkRoom(code);
+  if (!status.exists) throw new Error('共有コードが見つかりませんでした。');
+  if (!status.joinable) throw new Error('この共有は定員に達しています。');
+
+  // スナップショット受信まで CanvasView を即時表示するための最小限のプレースホルダ
+  const placeholderNotebook = createEmptyNotebook({ title: '共有ノート', mode: 'infinite' });
+  try {
+    await client.connectAsGuest(code);
+    client.send({ type: 'request_snapshot' });
+    openCanvas(placeholderNotebook, { isEphemeral: true, realtimeClient: client });
+  } catch (error) {
+    client.disconnect();
+    throw error;
+  }
+}
 
 const autoSaver = createAutoSaver(350, {
   onSaving: () => {
@@ -125,49 +166,63 @@ async function refreshHomeData(): Promise<void> {
   activeHomeView.updateData(notebooks, folders);
 }
 
+/** ホーム画面の変更操作を共通処理する（保存 → 同期通知 → 一覧再読込。失敗時はログのみ） */
+function runHomeMutation(action: () => Promise<unknown>): void {
+  const execute = async (): Promise<void> => {
+    await action();
+    syncEngine.notifyLocalChange();
+    await refreshHomeData();
+  };
+  void execute().catch((err) => console.error('[CanvasNote]', err));
+}
+
 async function openHome(): Promise<void> {
+  const generation = ++navGeneration;
   await autoSaver.flush();
+  if (generation !== navGeneration) return;
   // ノート編集からホームへ戻った区切りで未同期差分を省電力送信
   syncEngine.flushIfDirty();
   unmountCurrentView();
 
   const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
+  if (generation !== navGeneration) return;
   activeHomeView = new HomeView(
-    root!,
+    appRoot,
     {
       onOpenNotebook: (id) => {
-        void openNotebookById(id);
+        void openNotebookById(id).catch((err) => console.error('[CanvasNote]', err));
       },
       onCreateNotebook: (options) => {
-        void handleCreateNotebook(options);
+        void handleCreateNotebook(options).catch((err) => console.error('[CanvasNote]', err));
       },
       onRenameNotebook: (id, nextTitle) => {
-        void handleRenameNotebook(id, nextTitle);
+        void handleRenameNotebook(id, nextTitle).catch((err) => console.error('[CanvasNote]', err));
       },
       onDeleteNotebook: (id) => {
-        void handleDeleteNotebook(id);
+        void handleDeleteNotebook(id).catch((err) => console.error('[CanvasNote]', err));
       },
       onToggleFavorite: (id) => {
-        void handleToggleFavorite(id);
+        void handleToggleFavorite(id).catch((err) => console.error('[CanvasNote]', err));
       },
       onMoveNotebook: (id, folderId) => {
-        void handleMoveNotebook(id, folderId);
+        void handleMoveNotebook(id, folderId).catch((err) => console.error('[CanvasNote]', err));
       },
       onUpdateCover: (id, cover) => {
-        void handleUpdateCover(id, cover);
+        void handleUpdateCover(id, cover).catch((err) => console.error('[CanvasNote]', err));
       },
       onCreateFolder: (options) => {
-        void handleCreateFolder(options);
+        void handleCreateFolder(options).catch((err) => console.error('[CanvasNote]', err));
       },
       onUpdateFolder: (folder) => {
-        void handleUpdateFolder(folder);
+        void handleUpdateFolder(folder).catch((err) => console.error('[CanvasNote]', err));
       },
       onDeleteFolder: (folderId) => {
-        void handleDeleteFolder(folderId);
+        void handleDeleteFolder(folderId).catch((err) => console.error('[CanvasNote]', err));
       },
       onOpenSyncModal: () => {
         syncModal.open(syncEngine.getSnapshot());
       },
+      onJoinRealtimeSession: () => openJoinRealtimeModal(),
     },
     notebooks,
     folders,
@@ -176,7 +231,9 @@ async function openHome(): Promise<void> {
 }
 
 async function openNotebookById(id: string): Promise<void> {
+  const generation = ++navGeneration;
   const notebook = await getNotebook(id);
+  if (generation !== navGeneration) return;
   if (!notebook) {
     await openHome();
     return;
@@ -184,18 +241,40 @@ async function openNotebookById(id: string): Promise<void> {
   openCanvas(notebook);
 }
 
-function openCanvas(notebook: Notebook): void {
+function openCanvas(
+  notebook: Notebook,
+  options?: { isEphemeral?: boolean; realtimeClient?: RealtimeClient },
+): void {
+  let isEphemeral = options?.isEphemeral ?? false;
   unmountCurrentView();
 
-  activeCanvasView = new CanvasView(root!, notebook, {
-    onBackHome: () => {
-      void openHome();
+  activeCanvasView = new CanvasView(
+    appRoot,
+    notebook,
+    {
+      onBackHome: () => {
+        void openHome().catch((err) => console.error('[CanvasNote]', err));
+      },
+      onNotebookChange: (updated) => {
+        // 一時セッション中は IndexedDB を汚染しないよう自動保存へ渡さない
+        if (isEphemeral) return;
+        activeCanvasView?.setSaveStatus('saving');
+        autoSaver.schedule(updated);
+      },
     },
-    onNotebookChange: (updated) => {
-      activeCanvasView?.setSaveStatus('saving');
-      autoSaver.schedule(updated);
+    {
+      isEphemeral,
+      realtimeClient: options?.realtimeClient,
+      onSaveEphemeral: isEphemeral
+        ? async (updated) => {
+            await saveNotebook(updated);
+            isEphemeral = false;
+            syncEngine.notifyLocalChange();
+            activeCanvasView?.setSaveStatus('saved');
+          }
+        : undefined,
     },
-  });
+  );
 }
 
 async function handleCreateNotebook(options: {
@@ -213,35 +292,23 @@ async function handleCreateNotebook(options: {
 }
 
 async function handleRenameNotebook(id: string, nextTitle: string): Promise<void> {
-  const target = await getNotebook(id);
-  if (!target) return;
-  await saveNotebook({ ...target, title: nextTitle });
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => updateNotebook(id, (current) => ({ ...current, title: nextTitle })));
 }
 
 async function handleDeleteNotebook(id: string): Promise<void> {
-  await deleteNotebook(id);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => deleteNotebook(id));
 }
 
 async function handleToggleFavorite(id: string): Promise<void> {
-  await toggleNotebookFavorite(id);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => toggleNotebookFavorite(id));
 }
 
 async function handleMoveNotebook(id: string, folderId: string | null): Promise<void> {
-  await moveNotebookToFolder(id, folderId);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => moveNotebookToFolder(id, folderId));
 }
 
 async function handleUpdateCover(id: string, cover: NotebookCover): Promise<void> {
-  await updateNotebookCover(id, cover);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => updateNotebookCover(id, cover));
 }
 
 async function handleCreateFolder(options: {
@@ -249,46 +316,70 @@ async function handleCreateFolder(options: {
   parentId: string | null;
   color: string;
 }): Promise<void> {
-  await createFolder(options);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => createFolder(options));
 }
 
 async function handleUpdateFolder(folder: Folder): Promise<void> {
-  await saveFolder(folder);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => saveFolder(folder));
 }
 
 async function handleDeleteFolder(folderId: string): Promise<void> {
-  await deleteFolderMoveChildrenToRoot(folderId);
-  syncEngine.notifyLocalChange();
-  await refreshHomeData();
+  runHomeMutation(() => deleteFolderMoveChildrenToRoot(folderId));
 }
 
 async function bootstrap(): Promise<void> {
-  void requestPersistentStorage();
+  void requestPersistentStorage().catch((err) => console.error('[CanvasNote]', err));
+
+  // ?join=XXXXXX の共有リンクで起動した場合は、リロード時の誤再実行を防ぐため先にクエリを除去する
+  const joinCode = normalizeRoomCode(
+    new URLSearchParams(window.location.search).get('join') ?? '',
+  );
+  if (joinCode) {
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+  }
 
   const existing = await listAllNotebooks();
   if (existing.length === 0) {
     await createNotebook({
       title: 'はじめてのCanvasNote',
       mode: 'infinite',
-      background: { theme: 'white', pattern: 'grid', gridSize: 32 },
+      background: { theme: 'white', pattern: 'grid', gridSize: DEFAULT_GRID_SIZE },
     });
   }
 
   await openHome();
 
+  if (joinCode) {
+    if (RealtimeClient.isConfigured()) {
+      try {
+        await joinRealtimeRoom(joinCode);
+      } catch {
+        openJoinRealtimeModal(joinCode);
+      }
+    } else {
+      openJoinRealtimeModal(joinCode);
+    }
+  }
+
   // 起動時自動同期（連携済み＆オンライン時のみサイレント実行）
   const snap = syncEngine.getSnapshot();
   if (snap.linked && snap.autoSyncEnabled && navigator.onLine) {
-    void syncEngine.syncNow({ interactive: false });
+    void syncEngine.syncNow({ interactive: false }).catch((err) => console.error('[CanvasNote]', err));
   }
 }
 
 window.addEventListener('beforeunload', () => {
-  void autoSaver.flush();
+  void autoSaver.flush().catch((err) => console.error('[CanvasNote]', err));
 });
 
-void bootstrap();
+window.addEventListener('pagehide', () => {
+  void autoSaver.flush().catch((err) => console.error('[CanvasNote]', err));
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    void autoSaver.flush().catch((err) => console.error('[CanvasNote]', err));
+  }
+});
+
+void bootstrap().catch((err) => console.error('[CanvasNote]', err));

@@ -7,7 +7,14 @@ import {
   type PageOrientation,
   type PageSizePreset,
 } from '../types/note';
-import { getThemeTokens, resolveInkColor } from './theme';
+import {
+  buildPaperPreviewCss,
+  escapeHtml,
+  resolvePageOrientation,
+  sanitizeCssColor,
+  sanitizeImageDataUrl,
+} from './domUtils';
+import { resolveInkColor } from './theme';
 
 export interface PagesModalCallbacks {
   onClose: () => void;
@@ -23,28 +30,21 @@ export interface PagesModalCallbacks {
   onExportSelectedPdf: (pageIds: string[]) => void;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+type AddPagePreset = Exclude<PageSizePreset, 'infinite' | 'custom'>;
+
+/** dataset.addPreset の型ガード（unsafe cast を避ける） */
+function isAddPagePreset(value: string | undefined): value is AddPagePreset {
+  return value === 'a4' || value === 'b5' || value === 'letter';
 }
 
-function buildMiniPaperCss(bg: BackgroundSettings): string {
-  const tokens = getThemeTokens(bg.theme);
-  const size = 12;
-  if (bg.pattern === 'grid') {
-    return `background-color: ${tokens.canvasBg}; background-image: linear-gradient(to right, ${tokens.patternLine} 1px, transparent 1px), linear-gradient(to bottom, ${tokens.patternLine} 1px, transparent 1px); background-size: ${size}px ${size}px;`;
-  }
-  if (bg.pattern === 'dot') {
-    return `background-color: ${tokens.canvasBg}; background-image: radial-gradient(${tokens.patternDot} 1px, transparent 1px); background-size: ${size}px ${size}px;`;
-  }
-  if (bg.pattern === 'ruled') {
-    return `background-color: ${tokens.canvasBg}; background-image: linear-gradient(to bottom, transparent ${size - 1}px, ${tokens.patternLine} ${size - 1}px); background-size: 100% ${size}px;`;
-  }
-  return `background-color: ${tokens.canvasBg};`;
+/** dataset.addOrientation の型ガード（unsafe cast を避ける） */
+function isPageOrientation(value: string | undefined): value is PageOrientation {
+  return value === 'portrait' || value === 'landscape';
+}
+
+/** dataset から空でない文字列IDを安全に取り出す */
+function getDatasetId(value: string | undefined): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
 /**
@@ -53,7 +53,7 @@ function buildMiniPaperCss(bg: BackgroundSettings): string {
  */
 export function buildPagePreviewSvg(page: Page, background: BackgroundSettings): string {
   const hasStrokes = page.strokes.length > 0;
-  const hasAssets = page.assets.some((a) => Boolean(a.dataUrl));
+  const hasAssets = page.assets.some((a) => sanitizeImageDataUrl(a.dataUrl) !== null);
   if (!hasStrokes && !hasAssets) return '';
 
   let minX = Infinity;
@@ -70,7 +70,7 @@ export function buildPagePreviewSvg(page: Page, background: BackgroundSettings):
   }
 
   for (const a of page.assets) {
-    if (!a.dataUrl) continue;
+    if (!sanitizeImageDataUrl(a.dataUrl)) continue;
     if (a.x < minX) minX = a.x;
     if (a.y < minY) minY = a.y;
     if (a.x + a.width > maxX) maxX = a.x + a.width;
@@ -86,18 +86,20 @@ export function buildPagePreviewSvg(page: Page, background: BackgroundSettings):
   const vbH = isPaged && page.height ? page.height : Math.max(120, maxY - minY + 48);
 
   const assetTags = page.assets
-    .filter((a) => Boolean(a.dataUrl))
+    .filter((a) => sanitizeImageDataUrl(a.dataUrl) !== null)
     .slice(0, 8)
-    .map(
-      (a) =>
-        `<image href="${a.dataUrl}" x="${a.x.toFixed(1)}" y="${a.y.toFixed(1)}" width="${a.width.toFixed(1)}" height="${a.height.toFixed(1)}" preserveAspectRatio="none" />`,
-    )
+    .map((a) => {
+      const safeDataUrl = sanitizeImageDataUrl(a.dataUrl);
+      if (!safeDataUrl) return '';
+      return `<image href="${escapeHtml(safeDataUrl)}" x="${a.x.toFixed(1)}" y="${a.y.toFixed(1)}" width="${a.width.toFixed(1)}" height="${a.height.toFixed(1)}" preserveAspectRatio="none" />`;
+    })
     .join('');
 
   const paths = strokes
     .map((s) => {
       if (s.points.length === 0) return '';
-      const color = resolveInkColor(s.color, background.theme);
+      const color = sanitizeCssColor(resolveInkColor(s.color, background.theme));
+      const opacity = Number.isFinite(s.opacity) ? Math.min(1, Math.max(0, s.opacity)) : 1;
       const step = s.points.length > 50 ? Math.ceil(s.points.length / 35) : 1;
       const d: string[] = [];
       for (let i = 0; i < s.points.length; i += step) {
@@ -105,7 +107,7 @@ export function buildPagePreviewSvg(page: Page, background: BackgroundSettings):
       }
       const last = s.points[s.points.length - 1];
       d.push(`L${last.x.toFixed(1)},${last.y.toFixed(1)}`);
-      return `<path d="${d.join(' ')}" fill="none" stroke="${color}" stroke-width="${Math.max(2, s.width * 1.2).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${s.opacity}" />`;
+      return `<path d="${d.join(' ')}" fill="none" stroke="${escapeHtml(color)}" stroke-width="${Math.max(2, s.width * 1.2).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${opacity}" />`;
     })
     .join('');
 
@@ -114,10 +116,7 @@ export function buildPagePreviewSvg(page: Page, background: BackgroundSettings):
 
 function formatPageBadge(page: Page): string {
   if (page.sizePreset === 'infinite') return '無限';
-  const orientLabel =
-    page.orientation === 'landscape' || (page.width && page.height && page.width > page.height)
-      ? '横'
-      : '縦';
+  const orientLabel = resolvePageOrientation(page) === 'landscape' ? '横' : '縦';
   if (page.sizePreset === 'a4') return `A4 ${orientLabel}`;
   if (page.sizePreset === 'b5') return `B5 ${orientLabel}`;
   if (page.sizePreset === 'letter') return `Letter ${orientLabel}`;
@@ -139,6 +138,13 @@ export class PagesModal {
   private draggingPageId: string | null = null;
   private lastNotebook: Notebook | null = null;
 
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (!this.isOpen || event.key !== 'Escape') return;
+    event.stopPropagation();
+    this.callbacks.onClose();
+    if (this.isOpen) this.close();
+  };
+
   constructor(hostEl: HTMLElement, callbacks: PagesModalCallbacks) {
     this.hostEl = hostEl;
     this.callbacks = callbacks;
@@ -146,6 +152,8 @@ export class PagesModal {
 
   public open(notebook: Notebook): void {
     this.isOpen = true;
+    document.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keydown', this.handleKeyDown);
     this.selectionMode = false;
     this.selectedIds.clear();
     const active =
@@ -162,11 +170,17 @@ export class PagesModal {
 
   public close(): void {
     this.isOpen = false;
+    document.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keydown', this.handleKeyDown);
     this.selectionMode = false;
     this.selectedIds.clear();
     this.draggingPageId = null;
     this.hostEl.classList.add('hidden');
     this.hostEl.innerHTML = '';
+  }
+
+  public destroy(): void {
+    this.close();
   }
 
   public get openState(): boolean {
@@ -247,7 +261,7 @@ export class PagesModal {
                       ${selectedCount === 0 ? 'disabled' : ''}
                       class="cn-btn h-8 px-3 rounded-lg text-xs font-medium ${selectedCount === 0 ? 'opacity-40 cursor-not-allowed' : ''}"
                       style="background-color: var(--cn-active-bg); color: var(--cn-active-text);"
-                    >選択ページをPDF出力</button>
+                    >選択ページを書き出し</button>
                     <button
                       type="button"
                       data-delete-selected
@@ -318,9 +332,10 @@ export class PagesModal {
                 const isCurrent = page.id === activeId;
                 const isSelected = this.selectedIds.has(page.id);
                 const pageBg = resolvePageBackground(notebook.background, page);
-                const paperCss = buildMiniPaperCss(pageBg);
+                const paperCss = buildPaperPreviewCss(pageBg, 12);
                 const previewSvg = buildPagePreviewSvg(page, pageBg);
-                const isLandscape = Boolean(page.width && page.height && page.width > page.height);
+                const isLandscape = resolvePageOrientation(page) === 'landscape';
+                const escapedPageId = escapeHtml(page.id);
                 const borderStyle = isSelected
                   ? 'var(--cn-accent)'
                   : isCurrent
@@ -330,7 +345,7 @@ export class PagesModal {
                 return `
                   <div
                     draggable="${!this.selectionMode}"
-                    data-page-card="${page.id}"
+                    data-page-card="${escapedPageId}"
                     class="rounded-xl border overflow-hidden flex flex-col transition-transform"
                     style="border-color: ${borderStyle}; box-shadow: ${
                       isSelected || isCurrent ? '0 0 0 2px rgba(37,99,235,0.24)' : 'none'
@@ -338,7 +353,7 @@ export class PagesModal {
                   >
                     <button
                       type="button"
-                      data-card-action="${page.id}"
+                      data-card-action="${escapedPageId}"
                       class="relative ${isLandscape ? 'aspect-[4/3]' : 'aspect-[3/4]'} w-full overflow-hidden border-b"
                       style="${paperCss} border-color: var(--cn-border);"
                     >
@@ -373,24 +388,24 @@ export class PagesModal {
                       <div class="flex items-center gap-0.5">
                         <button
                           type="button"
-                          data-move-page-left="${page.id}"
+                          data-move-page-left="${escapedPageId}"
                           ${idx === 0 ? 'disabled' : ''}
                           title="前へ移動"
                           class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === 0 ? 'opacity-25' : ''}"
                         >←</button>
                         <button
                           type="button"
-                          data-move-page-right="${page.id}"
+                          data-move-page-right="${escapedPageId}"
                           ${idx === total - 1 ? 'disabled' : ''}
                           title="後ろへ移動"
                           class="cn-btn w-6 h-6 rounded flex items-center justify-center ${idx === total - 1 ? 'opacity-25' : ''}"
                         >→</button>
                       </div>
                       <div class="flex items-center gap-1">
-                        <button type="button" data-dup-page="${page.id}" title="複製" class="cn-btn px-1.5 py-0.5 rounded hover:opacity-75">複製</button>
+                        <button type="button" data-dup-page="${escapedPageId}" title="複製" class="cn-btn px-1.5 py-0.5 rounded hover:opacity-75">複製</button>
                         ${
                           total > 1
-                            ? `<button type="button" data-del-page="${page.id}" title="削除" class="cn-btn px-1.5 py-0.5 rounded text-red-500 hover:bg-red-500/10">削除</button>`
+                            ? `<button type="button" data-del-page="${escapedPageId}" title="削除" class="cn-btn px-1.5 py-0.5 rounded text-red-500 hover:bg-red-500/10">削除</button>`
                             : ''
                         }
                       </div>
@@ -447,7 +462,8 @@ export class PagesModal {
 
     el.querySelectorAll<HTMLButtonElement>('[data-add-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const preset = btn.dataset.addPreset as Exclude<PageSizePreset, 'infinite' | 'custom'>;
+        const preset = btn.dataset.addPreset;
+        if (!isAddPagePreset(preset)) return;
         this.draftAddPreset = preset;
         if (this.lastNotebook) this.render(this.lastNotebook);
       });
@@ -455,7 +471,9 @@ export class PagesModal {
 
     el.querySelectorAll<HTMLButtonElement>('[data-add-orientation]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.draftAddOrientation = btn.dataset.addOrientation as PageOrientation;
+        const orientation = btn.dataset.addOrientation;
+        if (!isPageOrientation(orientation)) return;
+        this.draftAddOrientation = orientation;
         if (this.lastNotebook) this.render(this.lastNotebook);
       });
     });
@@ -470,7 +488,7 @@ export class PagesModal {
 
     el.querySelectorAll<HTMLButtonElement>('[data-card-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.cardAction;
+        const id = getDatasetId(btn.dataset.cardAction);
         if (!id) return;
         if (this.selectionMode) {
           if (this.selectedIds.has(id)) {
@@ -488,32 +506,32 @@ export class PagesModal {
 
     el.querySelectorAll<HTMLButtonElement>('[data-move-page-left]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.movePageLeft;
+        const id = getDatasetId(btn.dataset.movePageLeft);
         if (id) this.callbacks.onMovePageOrder(id, -1);
       });
     });
     el.querySelectorAll<HTMLButtonElement>('[data-move-page-right]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.movePageRight;
+        const id = getDatasetId(btn.dataset.movePageRight);
         if (id) this.callbacks.onMovePageOrder(id, 1);
       });
     });
     el.querySelectorAll<HTMLButtonElement>('[data-dup-page]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.dupPage;
+        const id = getDatasetId(btn.dataset.dupPage);
         if (id) this.callbacks.onDuplicatePage(id);
       });
     });
     el.querySelectorAll<HTMLButtonElement>('[data-del-page]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.delPage;
+        const id = getDatasetId(btn.dataset.delPage);
         if (id) this.callbacks.onDeletePages([id]);
       });
     });
 
     // ドラッグ＆ドロップによるページ並び替え
     el.querySelectorAll<HTMLElement>('[data-page-card]').forEach((card) => {
-      const pageId = card.dataset.pageCard;
+      const pageId = getDatasetId(card.dataset.pageCard);
       if (!pageId) return;
 
       card.addEventListener('dragstart', (e) => {

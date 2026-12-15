@@ -6,6 +6,10 @@
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 
+const DRIVE_REQUEST_TIMEOUT_MS = 30_000;
+const DRIVE_MAX_RETRIES = 2;
+const DRIVE_RETRY_DELAYS_MS = [500, 1500] as const;
+
 export const CANVAS_NOTE_DRIVE_FOLDER_NAME = 'CanvasNote';
 
 export interface DriveFileMeta {
@@ -15,19 +19,119 @@ export interface DriveFileMeta {
   appProperties?: Record<string, string>;
 }
 
+/** HTTP ステータスを保持する Drive API エラー（404 / 401 / 429 / 5xx の判別用） */
+export class DriveApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'DriveApiError';
+    this.status = status;
+    Object.setPrototypeOf(this, DriveApiError.prototype);
+  }
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function isIdempotentMethod(method: string): boolean {
+  return (
+    method === 'GET' ||
+    method === 'HEAD' ||
+    method === 'PUT' ||
+    method === 'PATCH' ||
+    method === 'DELETE'
+  );
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 async function driveFetch(
   url: string,
   token: string,
   init?: RequestInit,
 ): Promise<Response> {
-  const headers = new Headers(init?.headers);
-  headers.set('Authorization', `Bearer ${token}`);
-  const resp = await fetch(url, { ...init, headers });
-  if (!resp.ok) {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const idempotent = isIdempotentMethod(method);
+
+  for (let attempt = 0; attempt <= DRIVE_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const callerSignal = init?.signal ?? null;
+    const onCallerAbort = (): void => {
+      controller.abort();
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    const timeoutId = setTimeout(() => {
+      controller.abort();
+    }, DRIVE_REQUEST_TIMEOUT_MS);
+
+    let resp: Response | null = null;
+    let fetchError: unknown = null;
+    try {
+      const headers = new Headers(init?.headers);
+      headers.set('Authorization', `Bearer ${token}`);
+      resp = await fetch(url, { ...init, headers, signal: controller.signal });
+    } catch (err) {
+      fetchError = err;
+    } finally {
+      clearTimeout(timeoutId);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+
+    if (fetchError !== null) {
+      const isAbortError =
+        typeof fetchError === 'object' &&
+        fetchError !== null &&
+        (fetchError as { name?: unknown }).name === 'AbortError';
+      const isTimeout = isAbortError && !callerSignal?.aborted;
+      const message = isTimeout
+        ? `Google Drive API Error (0): Request timed out after ${DRIVE_REQUEST_TIMEOUT_MS}ms`
+        : fetchError instanceof Error
+          ? fetchError.message
+          : 'Google Drive API Error (0): Network request failed';
+      // ネットワークエラーは冪等な呼び出しのみリトライする（自前のタイムアウトは即座に失敗させる）
+      const canRetryNetwork = idempotent && !isTimeout && !callerSignal?.aborted;
+      if (attempt < DRIVE_MAX_RETRIES && canRetryNetwork) {
+        await delay(DRIVE_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw new DriveApiError(message, 0);
+    }
+
+    if (!resp) {
+      throw new DriveApiError('Google Drive API Error (0): Empty response', 0);
+    }
+
+    if (resp.ok) {
+      return resp;
+    }
+
     const errText = await resp.text().catch(() => '');
-    throw new Error(`Google Drive API Error (${resp.status}): ${errText.slice(0, 200)}`);
+    if (attempt < DRIVE_MAX_RETRIES && isRetryableStatus(resp.status)) {
+      await delay(DRIVE_RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+    throw new DriveApiError(
+      `Google Drive API Error (${resp.status}): ${errText.slice(0, 200)}`,
+      resp.status,
+    );
   }
-  return resp;
+
+  // 到達しないはず（ループ末尾で必ず return / throw する）
+  throw new DriveApiError('Google Drive API Error (0): Request failed', 0);
 }
 
 /** マイドライブ直下に `CanvasNote` フォルダを検索し、無ければ作成してフォルダIDを返す */
@@ -139,5 +243,13 @@ export async function upsertJsonFile(
 /** Drive上のファイルを削除する */
 export async function deleteDriveFile(token: string, fileId: string): Promise<void> {
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`;
-  await driveFetch(url, token, { method: 'DELETE' });
+  try {
+    await driveFetch(url, token, { method: 'DELETE' });
+  } catch (err) {
+    // 既に削除済み（404）は冪等な成功として扱う
+    if (err instanceof DriveApiError && err.status === 404) {
+      return;
+    }
+    throw err;
+  }
 }

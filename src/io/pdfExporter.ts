@@ -1,5 +1,7 @@
 import { LineCapStyle, PDFDocument, rgb, type PDFImage, type PDFPage } from 'pdf-lib';
 import {
+  DEFAULT_GRID_SIZE,
+  PAGE_SIZE_PRESETS,
   resolvePageBackground,
   type Asset,
   type BBox,
@@ -10,6 +12,7 @@ import {
   type Stroke,
 } from '../types/note';
 import { getThemeTokens, resolveInkColor } from '../ui/theme';
+import { downloadBlob } from './download';
 
 /**
  * PDF出力モード（Task 5 決定 2: A — デフォルトは白背景・印刷向け出力）
@@ -90,6 +93,9 @@ function computePageContentBounds(page: Page): BBox | null {
 /** DataURL を Uint8Array にデコードする */
 function dataUrlToBytes(dataUrl: string): { bytes: Uint8Array; mime: string } {
   const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) {
+    throw new Error('Invalid data URL: missing comma separator');
+  }
   const header = dataUrl.slice(0, commaIdx);
   const base64 = dataUrl.slice(commaIdx + 1);
   const mimeMatch = header.match(/data:([^;]+)/);
@@ -123,7 +129,7 @@ function drawVectorPattern(
   if (background.pattern === 'blank') return;
 
   const tokens = getThemeTokens(background.theme);
-  const grid = Math.max(12, background.gridSize || 32);
+  const grid = Math.max(12, background.gridSize || DEFAULT_GRID_SIZE);
   const minorColor = cssColorToPdfRgb(tokens.patternLine);
   const majorColor = cssColorToPdfRgb(tokens.patternMajorLine);
   const dotColor = cssColorToPdfRgb(tokens.patternDot);
@@ -261,6 +267,57 @@ function drawVectorStroke(
   });
 }
 
+export interface ExportPageLayout {
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
+/** 書き出し対象のページ配列を解決する（PDF・画像書き出し共通） */
+export function resolveExportTargetPages(
+  notebook: Notebook,
+  scope: PdfPageScope,
+  pageIds?: string[],
+): Page[] {
+  if (scope === 'selected' && pageIds && pageIds.length > 0) {
+    const idSet = new Set(pageIds);
+    const matched = notebook.pages.filter((p) => idSet.has(p.id));
+    if (matched.length > 0) return matched;
+    return [notebook.pages[0]];
+  }
+  if (scope === 'all') {
+    return notebook.pages;
+  }
+  return [notebook.pages.find((p) => p.id === notebook.activePageId) ?? notebook.pages[0]];
+}
+
+/** ページの書き出し領域（オフセットと幅・高さ）を計算する（PDF・画像書き出し共通） */
+export function computeExportPageLayout(page: Page, margin = DEFAULT_MARGIN_PX): ExportPageLayout {
+  const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
+  if (isPaged && page.width && page.height) {
+    return { offsetX: 0, offsetY: 0, width: page.width, height: page.height };
+  }
+
+  const contentBounds = computePageContentBounds(page);
+  if (contentBounds) {
+    return {
+      offsetX: contentBounds.minX - margin,
+      offsetY: contentBounds.minY - margin,
+      width: Math.max(200, contentBounds.maxX - contentBounds.minX + margin * 2),
+      height: Math.max(200, contentBounds.maxY - contentBounds.minY + margin * 2),
+    };
+  }
+
+  // 白紙の無限キャンバス時は A4 相当で出力
+  return {
+    offsetX: 0,
+    offsetY: 0,
+    width: PAGE_SIZE_PRESETS.a4.width,
+    height: PAGE_SIZE_PRESETS.a4.height,
+  };
+}
+
 /**
  * ノートから完全ベクターPDF（Uint8Array）を生成する。
  * - 無限キャンバス: 全ストローク・アセットを包含する BBox + 余白(40px) の1枚まるごとベクターPDF
@@ -276,20 +333,7 @@ export async function generateVectorPdf(
   pdfDoc.setProducer('CanvasNote Vector PDF Exporter');
 
   const margin = options.margin ?? DEFAULT_MARGIN_PX;
-  let targetPages: Page[];
-  if (options.scope === 'selected' && options.pageIds && options.pageIds.length > 0) {
-    const idSet = new Set(options.pageIds);
-    targetPages = notebook.pages.filter((p) => idSet.has(p.id));
-    if (targetPages.length === 0) {
-      targetPages = [notebook.pages[0]];
-    }
-  } else if (options.scope === 'all') {
-    targetPages = notebook.pages;
-  } else {
-    targetPages = [
-      notebook.pages.find((p) => p.id === notebook.activePageId) ?? notebook.pages[0],
-    ];
-  }
+  const targetPages = resolveExportTargetPages(notebook, options.scope, options.pageIds);
 
   // print-white 時は白テーマ扱いで黒インクをそのまま黒出力
   const effectiveTheme: BackgroundTheme =
@@ -297,31 +341,7 @@ export async function generateVectorPdf(
   const tokens = getThemeTokens(effectiveTheme);
 
   for (const page of targetPages) {
-    const isPaged = page.sizePreset !== 'infinite' && Boolean(page.width && page.height);
-    const contentBounds = computePageContentBounds(page);
-
-    let offsetX: number;
-    let offsetY: number;
-    let pdfW: number;
-    let pdfH: number;
-
-    if (isPaged && page.width && page.height) {
-      offsetX = 0;
-      offsetY = 0;
-      pdfW = page.width;
-      pdfH = page.height;
-    } else if (contentBounds) {
-      offsetX = contentBounds.minX - margin;
-      offsetY = contentBounds.minY - margin;
-      pdfW = Math.max(200, contentBounds.maxX - contentBounds.minX + margin * 2);
-      pdfH = Math.max(200, contentBounds.maxY - contentBounds.minY + margin * 2);
-    } else {
-      // 白紙の無限キャンバス時は A4 相当で出力
-      offsetX = 0;
-      offsetY = 0;
-      pdfW = 794;
-      pdfH = 1123;
-    }
+    const { offsetX, offsetY, width: pdfW, height: pdfH } = computeExportPageLayout(page, margin);
 
     const pdfPage = pdfDoc.addPage([pdfW, pdfH]);
 
@@ -368,12 +388,17 @@ export async function generateVectorPdf(
   return pdfDoc.save();
 }
 
-/** ファイル名として安全な文字列へサニタイズ */
-export function buildPdfFileName(title: string): string {
+/** ファイル名として安全なベースタイトルへサニタイズ */
+export function sanitizeExportTitle(title: string): string {
   const safe = (title || 'CanvasNote')
     .replace(/[\\/:*?"<>|]/g, '_')
     .trim();
-  return `${safe || 'CanvasNote'}.pdf`;
+  return safe || 'CanvasNote';
+}
+
+/** PDF 出力ファイル名を生成する */
+export function buildPdfFileName(title: string): string {
+  return `${sanitizeExportTitle(title)}.pdf`;
 }
 
 /**
@@ -388,7 +413,7 @@ export async function exportAndSaveVectorPdf(
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const bytes = await generateVectorPdf(notebook, options);
   const fileName = buildPdfFileName(notebook.title);
-  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+  const blob = new Blob([bytes.slice()], { type: 'application/pdf' });
   const file = new File([blob], fileName, { type: 'application/pdf' });
 
   // 1. OS標準共有シート優先（iPad Safari / PWA 等）
@@ -413,13 +438,6 @@ export async function exportAndSaveVectorPdf(
   }
 
   // 2. 通常ダウンロード（PCブラウザ等）
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  downloadBlob(blob, fileName);
   return 'downloaded';
 }

@@ -3,6 +3,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   createDefaultCamera,
   generateId,
+  PAGE_SIZE_PRESETS,
   type Asset,
   type Page,
   type PageOrientation,
@@ -104,71 +105,154 @@ export async function importImageFile(file: File, options: ImportOptions): Promi
   return [asset];
 }
 
+interface RenderedPdfPage {
+  pageNumber: number;
+  baseWidth: number;
+  baseHeight: number;
+  orientation: PageOrientation;
+  displayWidth: number;
+  displayHeight: number;
+  dataUrl: string;
+}
+
+interface PdfPageDisplaySize {
+  displayWidth: number;
+  displayHeight: number;
+  displayScale: number;
+}
+
+/**
+ * PDF の全ページを高解像度レンダリングして onPage へ渡す共有ヘルパー。
+ * ページごとの cleanup / canvas リセットと、PDF 本体の destroy を
+ * 成功・失敗にかかわらず必ず実行する。
+ */
+async function forEachRenderedPdfPage(
+  file: File,
+  computeDisplaySize: (info: {
+    pageNumber: number;
+    baseWidth: number;
+    baseHeight: number;
+    orientation: PageOrientation;
+  }) => PdfPageDisplaySize,
+  onPage: (rendered: RenderedPdfPage) => void,
+  onProgress?: (current: number, total: number) => void,
+): Promise<void> {
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+  try {
+    const pdf = await loadingTask.promise;
+    const totalPages = pdf.numPages;
+
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      onProgress?.(pageNum, totalPages);
+
+      const page = await pdf.getPage(pageNum);
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        const baseViewport = page.getViewport({ scale: 1 });
+        const baseWidth = baseViewport.width;
+        const baseHeight = baseViewport.height;
+        const aspect = baseWidth / Math.max(1, baseHeight);
+        const orientation: PageOrientation = aspect >= 1 ? 'landscape' : 'portrait';
+        const { displayWidth, displayHeight, displayScale } = computeDisplaySize({
+          pageNumber: pageNum,
+          baseWidth,
+          baseHeight,
+          orientation,
+        });
+
+        // 表示幅に合わせつつ、描画解像度は Retina 相当（2x）で鮮明にレンダリング
+        const renderScale = Math.min(2.5, Math.max(1.5, displayScale * 2));
+        const renderViewport = page.getViewport({ scale: renderScale });
+
+        canvas = document.createElement('canvas');
+        canvas.width = Math.round(renderViewport.width);
+        canvas.height = Math.round(renderViewport.height);
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (!ctx) {
+          throw new Error('Failed to create 2D context for PDF rendering');
+        }
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({
+          canvasContext: ctx,
+          viewport: renderViewport,
+          canvas,
+        }).promise;
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+
+        onPage({
+          pageNumber: pageNum,
+          baseWidth,
+          baseHeight,
+          orientation,
+          displayWidth,
+          displayHeight,
+          dataUrl,
+        });
+      } finally {
+        try {
+          page.cleanup();
+        } catch {
+          // cleanup 失敗で本来のエラーや結果を覆わない
+        }
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      }
+    }
+  } finally {
+    try {
+      await loadingTask.destroy();
+    } catch {
+      // already destroyed / worker terminated などは無視する
+    }
+  }
+}
+
 /**
  * 複数ページPDFを pdfjs-dist で高解像度レンダリングし、
  * 縦方向に PDF_VERTICAL_GAP_PX (40px) 間隔で連続展開配置する Asset 配列を返す。
  */
 export async function importPdfFile(file: File, options: ImportOptions): Promise<Asset[]> {
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const totalPages = pdf.numPages;
   const maxW = options.maxWidth ?? DEFAULT_IMPORT_MAX_WIDTH;
   const assets: Asset[] = [];
 
   let currentY = Math.round(options.anchorY);
   const now = Date.now();
 
-  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-    options.onProgress?.(pageNum, totalPages);
-
-    const page = await pdf.getPage(pageNum);
-    const baseViewport = page.getViewport({ scale: 1 });
-
-    // 表示幅を maxW に合わせつつ、描画解像度は Retina 相当（2x）で鮮明にレンダリング
-    const displayScale = maxW / Math.max(1, baseViewport.width);
-    const displayW = Math.round(baseViewport.width * displayScale);
-    const displayH = Math.round(baseViewport.height * displayScale);
-
-    const renderScale = Math.min(2.5, Math.max(1.5, displayScale * 2));
-    const renderViewport = page.getViewport({ scale: renderScale });
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(renderViewport.width);
-    canvas.height = Math.round(renderViewport.height);
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      throw new Error('Failed to create 2D context for PDF rendering');
-    }
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    await page.render({
-      canvasContext: ctx,
-      viewport: renderViewport,
-      canvas,
-    }).promise;
-
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-
-    assets.push({
-      id: generateId('asset'),
-      kind: 'pdf-page',
-      x: Math.round(options.anchorX - displayW * 0.5),
-      y: currentY,
-      width: displayW,
-      height: displayH,
-      mimeType: 'image/jpeg',
-      dataUrl,
-      sourceName: file.name,
-      pageNumber: pageNum,
-      createdAt: now,
-    });
-
-    currentY += displayH + PDF_VERTICAL_GAP_PX;
-  }
+  await forEachRenderedPdfPage(
+    file,
+    ({ baseWidth, baseHeight }) => {
+      const displayScale = maxW / Math.max(1, baseWidth);
+      return {
+        displayScale,
+        displayWidth: Math.round(baseWidth * displayScale),
+        displayHeight: Math.round(baseHeight * displayScale),
+      };
+    },
+    ({ pageNumber, displayWidth, displayHeight, dataUrl }) => {
+      assets.push({
+        id: generateId('asset'),
+        kind: 'pdf-page',
+        x: Math.round(options.anchorX - displayWidth * 0.5),
+        y: currentY,
+        width: displayWidth,
+        height: displayHeight,
+        mimeType: 'image/jpeg',
+        dataUrl,
+        sourceName: file.name,
+        pageNumber,
+        createdAt: now,
+      });
+      currentY += displayHeight + PDF_VERTICAL_GAP_PX;
+    },
+    options.onProgress,
+  );
 
   return assets;
 }
@@ -196,78 +280,54 @@ export async function importPdfAsPages(
     onProgress?: (current: number, total: number) => void;
   },
 ): Promise<Page[]> {
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const totalPages = pdf.numPages;
   const pages: Page[] = [];
   const now = Date.now();
 
-  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-    options?.onProgress?.(pageNum, totalPages);
+  await forEachRenderedPdfPage(
+    file,
+    ({ baseWidth, baseHeight, orientation }) => {
+      // 縦長はA4幅基準、横長（スライド等）はA4横幅基準で縦横比を厳密維持
+      const targetWidth =
+        orientation === 'landscape' ? PAGE_SIZE_PRESETS.a4.height : PAGE_SIZE_PRESETS.a4.width;
+      const displayScale = targetWidth / Math.max(1, baseWidth);
+      return {
+        displayScale,
+        displayWidth: Math.round(baseWidth * displayScale),
+        displayHeight: Math.round(baseHeight * displayScale),
+      };
+    },
+    ({ pageNumber, orientation, displayWidth, displayHeight, dataUrl }) => {
+      const asset: Asset = {
+        id: generateId('asset'),
+        kind: 'pdf-page',
+        x: 0,
+        y: 0,
+        width: displayWidth,
+        height: displayHeight,
+        mimeType: 'image/jpeg',
+        dataUrl,
+        sourceName: file.name,
+        pageNumber,
+        createdAt: now,
+      };
 
-    const pdfPage = await pdf.getPage(pageNum);
-    const baseViewport = pdfPage.getViewport({ scale: 1 });
-    const aspect = baseViewport.width / Math.max(1, baseViewport.height);
-    const orientation: PageOrientation = aspect >= 1 ? 'landscape' : 'portrait';
-
-    // 縦長はA4幅(794px)基準、横長（スライド等）はA4横幅(1123px)基準で縦横比を厳密維持
-    const targetWidth = orientation === 'landscape' ? 1123 : 794;
-    const displayScale = targetWidth / Math.max(1, baseViewport.width);
-    const pageW = Math.round(baseViewport.width * displayScale);
-    const pageH = Math.round(baseViewport.height * displayScale);
-
-    const renderScale = Math.min(2.5, Math.max(1.5, displayScale * 2));
-    const renderViewport = pdfPage.getViewport({ scale: renderScale });
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(renderViewport.width);
-    canvas.height = Math.round(renderViewport.height);
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      throw new Error('Failed to create 2D context for PDF rendering');
-    }
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    await pdfPage.render({
-      canvasContext: ctx,
-      viewport: renderViewport,
-      canvas,
-    }).promise;
-
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    const asset: Asset = {
-      id: generateId('asset'),
-      kind: 'pdf-page',
-      x: 0,
-      y: 0,
-      width: pageW,
-      height: pageH,
-      mimeType: 'image/jpeg',
-      dataUrl,
-      sourceName: file.name,
-      pageNumber: pageNum,
-      createdAt: now,
-    };
-
-    pages.push({
-      id: generateId('page'),
-      order: pageNum - 1,
-      sizePreset: 'custom',
-      orientation,
-      width: pageW,
-      height: pageH,
-      backgroundPatternOverride: 'blank',
-      strokes: [],
-      assets: [asset],
-      camera: createDefaultCamera(),
-      createdAt: now,
-      updatedAt: now,
-    });
-  }
+      pages.push({
+        id: generateId('page'),
+        order: pageNumber - 1,
+        sizePreset: 'custom',
+        orientation,
+        width: displayWidth,
+        height: displayHeight,
+        backgroundPatternOverride: 'blank',
+        strokes: [],
+        assets: [asset],
+        camera: createDefaultCamera(),
+        createdAt: now,
+        updatedAt: now,
+      });
+    },
+    options?.onProgress,
+  );
 
   return pages;
 }

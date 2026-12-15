@@ -2,6 +2,8 @@ import Dexie, { type EntityTable } from 'dexie';
 import {
   createEmptyFolder,
   createEmptyNotebook,
+  DEFAULT_GRID_SIZE,
+  LEGACY_DEFAULT_GRID_SIZE,
   toNotebookSummary,
   type BackgroundSettings,
   type DeletedItemRecord,
@@ -110,7 +112,19 @@ export async function listAllNotebooks(): Promise<Notebook[]> {
 
 /** 指定IDのノートを読み込む */
 export async function getNotebook(id: string): Promise<Notebook | undefined> {
-  return db.notebooks.get(id);
+  const nb = await db.notebooks.get(id);
+  if (!nb) return undefined;
+  // 旧デフォルト(32px)のままの既存ノートは新しい5mm方眼(19px)へ自動正規化する
+  if (!nb.background.gridSize || nb.background.gridSize === LEGACY_DEFAULT_GRID_SIZE) {
+    return {
+      ...nb,
+      background: {
+        ...nb.background,
+        gridSize: DEFAULT_GRID_SIZE,
+      },
+    };
+  }
+  return nb;
 }
 
 /** 新規ノートを作成して IndexedDB に保存する */
@@ -149,11 +163,31 @@ export async function deleteNotebook(id: string): Promise<void> {
   });
 }
 
+/**
+ * ノートをアトミックに読み書き更新する。
+ * 現在の値をトランザクション内で読み直してから updater を適用するため、
+ * 連続した更新でも競合して変更を取りこぼすことがない。
+ */
+export async function updateNotebook(
+  id: string,
+  updater: (current: Notebook) => Notebook,
+): Promise<Notebook | null> {
+  return db.transaction('rw', db.notebooks, async () => {
+    const current = await db.notebooks.get(id);
+    if (!current) return null;
+    const updated: Notebook = {
+      ...updater(current),
+      id,
+      updatedAt: Date.now(),
+    };
+    await db.notebooks.put(updated);
+    return updated;
+  });
+}
+
 /** ノートのお気に入り状態をトグルする */
 export async function toggleNotebookFavorite(id: string): Promise<Notebook | null> {
-  const target = await db.notebooks.get(id);
-  if (!target) return null;
-  return saveNotebook({ ...target, isFavorite: !target.isFavorite });
+  return updateNotebook(id, (current) => ({ ...current, isFavorite: !current.isFavorite }));
 }
 
 /** ノートの所属フォルダを変更する */
@@ -161,9 +195,7 @@ export async function moveNotebookToFolder(
   id: string,
   folderId: string | null,
 ): Promise<Notebook | null> {
-  const target = await db.notebooks.get(id);
-  if (!target) return null;
-  return saveNotebook({ ...target, folderId });
+  return updateNotebook(id, (current) => ({ ...current, folderId }));
 }
 
 /** ノートの表紙デザインを更新する */
@@ -171,9 +203,7 @@ export async function updateNotebookCover(
   id: string,
   cover: NotebookCover,
 ): Promise<Notebook | null> {
-  const target = await db.notebooks.get(id);
-  if (!target) return null;
-  return saveNotebook({ ...target, cover });
+  return updateNotebook(id, (current) => ({ ...current, cover }));
 }
 
 // ---- フォルダ管理（Task 8） ----
@@ -272,9 +302,21 @@ export async function deleteNotebookRaw(id: string): Promise<void> {
   });
 }
 
-/** 同期反映によるフォルダ削除（トゥームストーンを増やさない） */
+/** 同期反映によるフォルダ削除（トゥームストーンを増やさない。配下はルートへ移動して孤児参照を残さない） */
 export async function deleteFolderRaw(id: string): Promise<void> {
-  await db.folders.delete(id);
+  await db.transaction('rw', db.folders, db.notebooks, async () => {
+    const childFolders = await db.folders.where('parentId').equals(id).toArray();
+    for (const child of childFolders) {
+      await db.folders.put({ ...child, parentId: null });
+    }
+
+    const childNotebooks = await db.notebooks.where('folderId').equals(id).toArray();
+    for (const nb of childNotebooks) {
+      await db.notebooks.put({ ...nb, folderId: null });
+    }
+
+    await db.folders.delete(id);
+  });
 }
 
 /** アセットのバイナリ実体を保存する */
@@ -309,6 +351,10 @@ export function createAutoSaver(
 ): AutoSaver {
   let timerId: ReturnType<typeof setTimeout> | null = null;
   let pendingNotebook: Notebook | null = null;
+  // 直列化された保存チェーン。常に成功/失敗を吸収した Promise を保持し、
+  // 次の commit は必ず前の保存の完了後に実行される。
+  let chainTail: Promise<void> = Promise.resolve();
+  let inFlight: Promise<Notebook | null> | null = null;
 
   const commit = async (): Promise<Notebook | null> => {
     if (!pendingNotebook) return null;
@@ -325,31 +371,81 @@ export function createAutoSaver(
     }
   };
 
+  // commit を単一チェーンへ積む。実行時点で最新の pendingNotebook を保存するため、
+  // 連続 schedule や schedule と flush の競合でも書き順が逆転することはない。
+  const enqueueCommit = (): Promise<Notebook | null> => {
+    const task: Promise<Notebook | null> = chainTail.then(() => commit());
+    chainTail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    inFlight = task;
+    task.then(
+      () => {
+        if (inFlight === task) inFlight = null;
+      },
+      () => {
+        if (inFlight === task) inFlight = null;
+      },
+    );
+    return task;
+  };
+
+  const clearTimer = (): void => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
   return {
     schedule(notebook: Notebook) {
       pendingNotebook = notebook;
-      if (timerId !== null) {
-        clearTimeout(timerId);
-      }
+      clearTimer();
       timerId = setTimeout(() => {
         timerId = null;
-        void commit();
+        // タイマー経由の失敗は onError で通知済みのため、ここで握り潰して
+        // unhandled rejection にならないようにする。
+        enqueueCommit().catch(() => undefined);
       }, delayMs);
     },
 
     async flush() {
-      if (timerId !== null) {
-        clearTimeout(timerId);
-        timerId = null;
+      clearTimer();
+      let lastSaved: Notebook | null = null;
+      let hasError = false;
+      let firstError: unknown = undefined;
+
+      // 実行中の保存を待ち、保存中に新たに予約された pending も漏れなく保存する。
+      while (inFlight || pendingNotebook) {
+        if (!inFlight && pendingNotebook) {
+          clearTimer();
+          enqueueCommit();
+        }
+        const current = inFlight;
+        if (!current) break;
+        try {
+          const saved = await current;
+          if (saved) lastSaved = saved;
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+          }
+        }
+        if (inFlight === current) {
+          inFlight = null;
+        }
       }
-      return commit();
+
+      if (hasError) {
+        throw firstError;
+      }
+      return lastSaved;
     },
 
     cancel() {
-      if (timerId !== null) {
-        clearTimeout(timerId);
-        timerId = null;
-      }
+      clearTimer();
       pendingNotebook = null;
     },
   };

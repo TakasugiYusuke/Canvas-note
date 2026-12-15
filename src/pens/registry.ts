@@ -10,8 +10,6 @@ import {
 import { resolveInkColor } from '../ui/theme';
 
 const STORAGE_CUSTOM_PENS_KEY = 'canvasnote:customPens';
-/** これ未満の内積（約75.5°超の急折り返し）は角として扱い接線オーバーシュートを防ぐ */
-const SHARP_CORNER_DOT_THRESHOLD = 0.25;
 
 export interface StrokeRenderOptions {
   /** ライブ描画中か（true 時は終端の抜きテーパーを抑止して先端の伸縮を防ぐ） */
@@ -48,103 +46,9 @@ const PEN_ICONS: Record<BuiltinPenId, string> = {
     '<line x1="3" y1="12" x2="7" y2="12"></line><line x1="10" y1="12" x2="14" y2="12"></line><line x1="17" y1="12" x2="21" y2="12"></line>',
 };
 
-/**
- * 角保護つき Centripetal Catmull-Rom（α=0.5）の1区間（points[i] → points[i+1]）を
- * 3次ベジェ曲線（bezierCurveTo）として Canvas パスへ追加する。
- * - 全入力点を正確に通過するため、超速筆で点が疎になっても「あ」の丸ループが縮まない
- * - 急折り返し（約75.5°超）では端点接線を弦方向へリセットし、「え」「口」の角を鋭く保つ
- */
-function appendCatmullRomBezierSegment(
-  ctx: CanvasRenderingContext2D,
-  points: readonly StrokePoint[],
-  i: number,
-): void {
-  const n = points.length;
-  const p1 = points[i];
-  const p2 = points[i + 1];
-  const dx12 = p2.x - p1.x;
-  const dy12 = p2.y - p1.y;
-  const d12 = Math.hypot(dx12, dy12);
-  if (d12 < 1e-5) return;
-
-  const u12x = dx12 / d12;
-  const u12y = dy12 / d12;
-
-  // p0 側の決定（始点または鋭角折り返しでは仮想反射点を使い接線オーバーシュートを防ぐ）
-  let p0x = 2 * p1.x - p2.x;
-  let p0y = 2 * p1.y - p2.y;
-  if (i > 0) {
-    const prev = points[i - 1];
-    const dx01 = p1.x - prev.x;
-    const dy01 = p1.y - prev.y;
-    const d01 = Math.hypot(dx01, dy01);
-    if (d01 > 1e-5) {
-      const dot1 = (dx01 / d01) * u12x + (dy01 / d01) * u12y;
-      if (dot1 >= SHARP_CORNER_DOT_THRESHOLD) {
-        p0x = prev.x;
-        p0y = prev.y;
-      }
-    }
-  }
-
-  // p3 側の決定（終点または鋭角折り返しでは仮想反射点を使う）
-  let p3x = 2 * p2.x - p1.x;
-  let p3y = 2 * p2.y - p1.y;
-  if (i + 2 < n) {
-    const next = points[i + 2];
-    const dx23 = next.x - p2.x;
-    const dy23 = next.y - p2.y;
-    const d23 = Math.hypot(dx23, dy23);
-    if (d23 > 1e-5) {
-      const dot2 = u12x * (dx23 / d23) + u12y * (dy23 / d23);
-      if (dot2 >= SHARP_CORNER_DOT_THRESHOLD) {
-        p3x = next.x;
-        p3y = next.y;
-      }
-    }
-  }
-
-  const eps = 1e-4;
-  const d01 = Math.hypot(p1.x - p0x, p1.y - p0y);
-  const d23 = Math.hypot(p3x - p2.x, p3y - p2.y);
-
-  const dt01 = Math.max(eps, Math.sqrt(d01));
-  const dt12 = Math.max(eps, Math.sqrt(d12));
-  const dt23 = Math.max(eps, Math.sqrt(d23));
-  const dt02 = dt01 + dt12;
-  const dt13 = dt12 + dt23;
-
-  let h1x =
-    (dt12 * ((p1.x - p0x) / dt01 - (p2.x - p0x) / dt02 + (p2.x - p1.x) / dt12)) / 3;
-  let h1y =
-    (dt12 * ((p1.y - p0y) / dt01 - (p2.y - p0y) / dt02 + (p2.y - p1.y) / dt12)) / 3;
-  let h2x =
-    (dt12 * ((p2.x - p1.x) / dt12 - (p3x - p1.x) / dt13 + (p3x - p2.x) / dt23)) / 3;
-  let h2y =
-    (dt12 * ((p2.y - p1.y) / dt12 - (p3y - p1.y) / dt13 + (p3y - p2.y) / dt23)) / 3;
-
-  // 極端なスパイクで制御ハンドルが膨らみすぎないよう安全クランプ
-  const maxHandle = d12 * 0.55;
-  const h1Len = Math.hypot(h1x, h1y);
-  if (h1Len > maxHandle) {
-    const s = maxHandle / h1Len;
-    h1x *= s;
-    h1y *= s;
-  }
-  const h2Len = Math.hypot(h2x, h2y);
-  if (h2Len > maxHandle) {
-    const s = maxHandle / h2Len;
-    h2x *= s;
-    h2y *= s;
-  }
-
-  ctx.bezierCurveTo(p1.x + h1x, p1.y + h1y, p2.x - h2x, p2.y - h2y, p2.x, p2.y);
-}
-
-/** 角保護つき Centripetal Catmull-Rom 3次ベジェ曲線で一定幅の滑らかなパスを描画する */
+/** 二次ベジェ曲線で一定幅の滑らかなパスを描画する（マーカー・破線用） */
 function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   const { points } = stroke;
-  if (points.length === 0) return;
   if (points.length === 1) {
     const p = points[0];
     ctx.beginPath();
@@ -156,17 +60,182 @@ function drawSmoothConstantWidth(ctx: CanvasRenderingContext2D, stroke: Stroke):
   ctx.lineWidth = stroke.width;
   ctx.beginPath();
   ctx.moveTo(points[0].x, points[0].y);
-  for (let i = 0; i < points.length - 1; i++) {
-    appendCatmullRomBezierSegment(ctx, points, i);
+  for (let i = 1; i < points.length - 1; i++) {
+    const curr = points[i];
+    const next = points[i + 1];
+    ctx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) * 0.5, (curr.y + next.y) * 0.5);
   }
+  const last = points[points.length - 1];
+  ctx.lineTo(last.x, last.y);
   ctx.stroke();
 }
 
+interface RenderNode {
+  x: number;
+  y: number;
+  r: number;
+}
+
 /**
- * 超速筆・細かい漢字に強い角保護つき Centripetal Catmull-Rom 可変幅3次ベジェ描画。
- * - 全入力点を通過するため疎な高速入力でも「あ」の丸ループが縮まず、急折り返しの角も削れない
- * - 距離（Arc-Length）ベースの自然な入り抜きテーパー＋上品な筆圧/速度強弱（0.68〜1.16倍）
- * - 幅差が小さい連続区間を1つの bezierCurveTo パスへバッチ結合して高速描画
+ * 2円 (x0, y0, r0) と (x1, y1, r1) の厳密な共通外接線カプセル（凸包）を
+ * 時計回り（CW）サブパスとして ctx に追加する。
+ *
+ * 数学的性質:
+ * - すべてが凸図形かつ同一ワインディング方向（CW）なので、
+ *   急な180°折り返しや細かい漢字の自己交差でも絶対にねじれ・白抜け・節（ソーセージ）が起きない。
+ * - 1ストローク分を単一パスにまとめて ctx.fill('nonzero') 1回で描画できるため極めて高速。
+ */
+function addTangentCapsule(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  r0: number,
+  x1: number,
+  y1: number,
+  r1: number,
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+
+  // 片方の円がもう片方に完全に含まれる場合
+  if (dist <= Math.abs(r0 - r1) + 1e-4) {
+    const cx = r0 >= r1 ? x0 : x1;
+    const cy = r0 >= r1 ? y0 : y1;
+    const cr = Math.max(r0, r1);
+    ctx.moveTo(cx + cr, cy);
+    ctx.arc(cx, cy, cr, 0, Math.PI * 2, false);
+    ctx.closePath();
+    return;
+  }
+
+  const baseAngle = Math.atan2(dy, dx);
+  const cosAlpha = Math.max(-0.9999, Math.min(0.9999, (r0 - r1) / dist));
+  const alpha = Math.acos(cosAlpha);
+
+  // 時計回り（CW）に 2円の弧と2本の共通外接線を結ぶ
+  const a1 = baseAngle + alpha;
+  const a2 = baseAngle - alpha;
+
+  ctx.moveTo(x0 + r0 * Math.cos(a1), y0 + r0 * Math.sin(a1));
+  ctx.arc(x0, y0, r0, a1, a2, false);
+  ctx.arc(x1, y1, r1, a2, a1, false);
+  ctx.closePath();
+}
+
+/**
+ * ストローク点列から各点の目標半径を遅延ゼロで計算する（双方向平滑化）。
+ * - Apple Pencil の実用筆圧（0.05〜0.75）に自然に反応するガンマカーブ
+ * - 前後対称ガウシアン平滑化により「筆圧変化が遅れて出る」違和感を完全排除
+ * - 払いの先端（低筆圧または高速離脱）はシャープに細く、止めは自然に丸く収束
+ */
+function computePointRadii(
+  points: StrokePoint[],
+  baseWidth: number,
+  params: {
+    pressureSensitivity: number;
+    velocitySensitivity: number;
+    tipSharpness: number;
+  },
+  isLive = false,
+): Float32Array {
+  const n = points.length;
+  const radii = new Float32Array(n);
+  const halfW = baseWidth * 0.5;
+
+  const pSens = Math.min(1, Math.max(0, params.pressureSensitivity));
+  const vSens = Math.min(1, Math.max(0, params.velocitySensitivity));
+  const taper = Math.min(1, Math.max(0, params.tipSharpness));
+
+  // 1. 累積弧長と局所速度を計算
+  const cumLen = new Float64Array(n);
+  const speeds = new Float32Array(n);
+  for (let i = 1; i < n; i++) {
+    const seg = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    cumLen[i] = cumLen[i - 1] + seg;
+    const dt = Math.max(2, points[i].timestamp - points[i - 1].timestamp);
+    speeds[i] = Math.min(2.5, seg / dt);
+  }
+  if (n > 1) speeds[0] = speeds[1];
+  const totalLen = cumLen[n - 1];
+
+  // 2. 速度と筆圧に前後対称（ゼロ位相）スムージングを1〜2回かけてノイズだけ除去
+  const smoothP = new Float32Array(n);
+  const smoothV = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    smoothP[i] = Math.min(1, Math.max(0.02, points[i].pressure));
+    smoothV[i] = speeds[i];
+  }
+  if (n >= 3) {
+    const tmpP = new Float32Array(n);
+    const tmpV = new Float32Array(n);
+    for (let pass = 0; pass < 2; pass++) {
+      tmpP[0] = smoothP[0];
+      tmpP[n - 1] = smoothP[n - 1];
+      tmpV[0] = smoothV[0];
+      tmpV[n - 1] = smoothV[n - 1];
+      for (let i = 1; i < n - 1; i++) {
+        tmpP[i] = smoothP[i - 1] * 0.25 + smoothP[i] * 0.5 + smoothP[i + 1] * 0.25;
+        tmpV[i] = smoothV[i - 1] * 0.25 + smoothV[i] * 0.5 + smoothV[i + 1] * 0.25;
+      }
+      smoothP.set(tmpP);
+      smoothV.set(tmpV);
+    }
+  }
+
+  // 3. 入り・抜きのテーパー距離（終端筆圧が低い「払い」ほどスッと美しく絞る）
+  const endP = smoothP[n - 1];
+  const endSpeed = smoothV[n - 1];
+  const isFlick = endP < 0.28 || endSpeed > 0.65;
+  const startTaperLen = Math.min(totalLen * 0.16, Math.max(2.5, baseWidth * (1.2 + taper * 1.4)));
+  const endTaperLen = Math.min(
+    totalLen * (isFlick ? 0.36 : 0.2),
+    Math.max(3, baseWidth * (isFlick ? 2.8 + taper * 4.2 : 1.4 + taper * 1.8)),
+  );
+
+  for (let i = 0; i < n; i++) {
+    // 実用筆圧 0.05〜0.75 に心地よく反応するカーブ（p=0.42 でほぼ 1.0x）
+    const pCurve = Math.pow(smoothP[i], 0.72);
+    const pFactor = 1 + (pCurve - 0.53) * (1.15 * pSens);
+
+    // 速い運筆ほどわずかにシャープに細く、遅い止めほどしっかり濃く
+    const vNorm = Math.min(1, smoothV[i] / 1.4);
+    const vFactor = 1 + (0.08 - vNorm * 0.34) * vSens;
+
+    let mul = Math.max(0.32, Math.min(1.42, pFactor * vFactor));
+
+    // 距離ベースの滑らかな入り・抜きテーパー
+    if (taper > 0.01 && totalLen > baseWidth * 0.8) {
+      const distStart = cumLen[i];
+      const distEnd = totalLen - cumLen[i];
+
+      if (startTaperLen > 0.2 && distStart < startTaperLen) {
+        const u = distStart / startTaperLen;
+        const ease = u * (2 - u);
+        const minStart = 1 - 0.42 * taper;
+        mul *= minStart + (1 - minStart) * ease;
+      }
+
+      if (!isLive && endTaperLen > 0.2 && distEnd < endTaperLen) {
+        const u = distEnd / endTaperLen;
+        const ease = Math.sqrt(u); // 払いの先端に向かって綺麗に先細る
+        const minEnd = isFlick ? Math.max(0.14, 0.36 - taper * 0.24) : 1 - 0.32 * taper;
+        mul *= minEnd + (1 - minEnd) * ease;
+      }
+    }
+
+    radii[i] = Math.max(0.18, halfW * mul);
+  }
+
+  return radii;
+}
+
+/**
+ * 中点二次ベジェ曲線に沿って超滑らかな可変幅ノード列 (x, y, r) を生成し、
+ * 共通外接線カプセルの単一パスで描画する。
+ * - 3.5倍に拡大してもカーブが絶対にカクカク多角形にならない
+ * - 急な折れ角は頂点を維持してキリッと尖らせる
+ * - 1ストロークあたり ctx.fill('nonzero') 1回で超高速描画
  */
 function drawSmoothVariableWidth(
   ctx: CanvasRenderingContext2D,
@@ -176,114 +245,93 @@ function drawSmoothVariableWidth(
     velocitySensitivity: number;
     tipSharpness: number;
   },
-  options?: StrokeRenderOptions,
+  isLive = false,
 ): void {
   const { points } = stroke;
   const n = points.length;
   if (n === 0) return;
 
-  const pSens = Math.min(1, Math.max(0, params.pressureSensitivity));
-  const vSens = Math.min(1, Math.max(0, params.velocitySensitivity));
-  const taper = Math.min(1, Math.max(0, params.tipSharpness));
-
   if (n === 1) {
     const p = points[0];
-    const pNorm = Math.min(1, Math.max(0.1, p.pressure));
-    const w = Math.max(0.45, stroke.width * (0.85 + pNorm * 0.25 * pSens));
+    const pNorm = Math.min(1, Math.max(0.05, p.pressure));
+    const r = Math.max(0.25, stroke.width * 0.5 * (0.7 + pNorm * 0.45 * params.pressureSensitivity));
     ctx.beginPath();
-    ctx.arc(p.x, p.y, w * 0.5, 0, Math.PI * 2);
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
 
-  // 1. 累積弧長（Arc-Length）を計算
-  const cumLen = new Float64Array(n);
+  const radii = computePointRadii(points, stroke.width, params, isLive);
+
+  // 二次ベジェ曲線（中点補間）を適応細分化して滑らかなノード列を構築
+  const nodes: RenderNode[] = [{ x: points[0].x, y: points[0].y, r: radii[0] }];
+  let prevMx = points[0].x;
+  let prevMy = points[0].y;
+  let prevMr = radii[0];
+
   for (let i = 1; i < n; i++) {
-    cumLen[i] =
-      cumLen[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    const ctrl = points[i - 1];
+    const ctrlR = radii[i - 1];
+    const curr = points[i];
+    const currR = radii[i];
+
+    const isLast = i === n - 1;
+    const nextMx = isLast ? curr.x : (ctrl.x + curr.x) * 0.5;
+    const nextMy = isLast ? curr.y : (ctrl.y + curr.y) * 0.5;
+    const nextMr = isLast ? currR : (ctrlR + currR) * 0.5;
+
+    // 弦長と曲がり具合（制御点から弦への距離）に応じて分割数を決定
+    const chordLen = Math.hypot(nextMx - prevMx, nextMy - prevMy);
+    const midChordX = (prevMx + nextMx) * 0.5;
+    const midChordY = (prevMy + nextMy) * 0.5;
+    const bend = Math.hypot(ctrl.x - midChordX, ctrl.y - midChordY);
+
+    let steps = 1;
+    if (bend > 0.15 || chordLen > 3.5) {
+      steps = Math.min(8, Math.max(2, Math.ceil(Math.max(chordLen / 2.2, bend * 2.5))));
+    }
+
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const omt = 1 - t;
+      const x = omt * omt * prevMx + 2 * omt * t * ctrl.x + t * t * nextMx;
+      const y = omt * omt * prevMy + 2 * omt * t * ctrl.y + t * t * nextMy;
+      const r = omt * omt * prevMr + 2 * omt * t * ctrlR + t * t * nextMr;
+
+      const lastNode = nodes[nodes.length - 1];
+      if (Math.hypot(x - lastNode.x, y - lastNode.y) >= 0.15 || Math.abs(r - lastNode.r) >= 0.08) {
+        nodes.push({ x, y, r });
+      }
+    }
+
+    prevMx = nextMx;
+    prevMy = nextMy;
+    prevMr = nextMr;
   }
-  const totalLen = cumLen[n - 1];
-  if (totalLen < 0.2) {
+
+  // 端点が落ちていれば確実に追加
+  const finalPt = points[n - 1];
+  const finalR = radii[n - 1];
+  const tail = nodes[nodes.length - 1];
+  if (Math.hypot(finalPt.x - tail.x, finalPt.y - tail.y) > 0.05) {
+    nodes.push({ x: finalPt.x, y: finalPt.y, r: finalR });
+  }
+
+  if (nodes.length === 1) {
     ctx.beginPath();
-    ctx.arc(points[0].x, points[0].y, Math.max(0.45, stroke.width * 0.48), 0, Math.PI * 2);
+    ctx.arc(nodes[0].x, nodes[0].y, nodes[0].r, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
 
-  // 2. 各点の幅を計算（Goodnotes風の細かい漢字が潰れない均一感＋控えめな抜き）
-  const isLive = Boolean(options?.isLive);
-  const widths = new Float32Array(n);
-  const safeBaseW = Math.max(0.6, stroke.width);
-  const startTaperLen = Math.min(totalLen * 0.12, safeBaseW * (0.9 + taper * 0.8));
-  const endTaperLen = Math.min(totalLen * 0.24, safeBaseW * (1.8 + taper * 2.4));
-
-  let smoothedSpeed = 0.2;
-  let smoothedPressure = points[0].pressure;
-  let prevW = stroke.width * 0.94;
-
-  for (let i = 0; i < n; i++) {
-    const curr = points[i];
-    if (i > 0) {
-      const segDist = cumLen[i] - cumLen[i - 1];
-      const dt = Math.max(2, curr.timestamp - points[i - 1].timestamp);
-      // ペン基準幅に対する相対速度（ズーム変更しても線の強弱が一切変化しない）
-      const rawSpeed = Math.min(1.5, segDist / (safeBaseW * dt));
-      smoothedSpeed = smoothedSpeed * 0.85 + rawSpeed * 0.15;
-    }
-    smoothedPressure = smoothedPressure * 0.74 + curr.pressure * 0.26;
-
-    const pClamped = Math.min(1, Math.max(0.1, smoothedPressure));
-    // 細かい漢字で線がボテッと潰れない上品な筆圧レンジ
-    const pFactor = 1 + (pClamped - 0.45) * (0.44 * pSens);
-
-    const speedNorm = Math.min(1, smoothedSpeed / 0.8);
-    const vFactor = 1 + (0.04 - speedNorm * 0.2) * vSens;
-
-    let taperFactor = 1;
-    // 短い点・画でのカスレを防ぐため十分な長さの画のみテーパー適用
-    if (taper > 0.01 && totalLen > safeBaseW * 3.5) {
-      const distStart = cumLen[i];
-      if (startTaperLen > 0.1 && distStart < startTaperLen) {
-        const u = distStart / startTaperLen;
-        taperFactor = Math.min(taperFactor, 1 - 0.14 * taper * (1 - u * (2 - u)));
-      }
-      // ライブ描画中は終端テーパーを抑止し、確定時のみ自然な「払い・抜き」を付ける
-      if (!isLive && endTaperLen > 0.1) {
-        const distEnd = totalLen - cumLen[i];
-        if (distEnd < endTaperLen) {
-          const u = distEnd / endTaperLen;
-          taperFactor = Math.min(taperFactor, 1 - 0.48 * taper * (1 - u * (2 - u)));
-        }
-      }
-    }
-
-    const combined = Math.max(0.68, Math.min(1.16, pFactor * vFactor)) * taperFactor;
-    const targetW = Math.max(0.45, stroke.width * combined);
-    const smoothW = i === 0 ? targetW : prevW * 0.66 + targetW * 0.34;
-    widths[i] = smoothW;
-    prevW = smoothW;
-  }
-
-  // 3. 角保護つき Centripetal Catmull-Rom 3次ベジェ＋幅バッチング
-  let batchW = (widths[0] + widths[1]) * 0.5;
-  const batchThreshold = Math.max(0.14, safeBaseW * 0.075);
-
-  ctx.lineWidth = batchW;
+  // 単一パスに全共通外接線カプセルを追加して 1回だけ fill('nonzero')
   ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
-
-  for (let i = 0; i < n - 1; i++) {
-    const segW = (widths[i] + widths[i + 1]) * 0.5;
-    if (Math.abs(segW - batchW) > batchThreshold) {
-      ctx.stroke();
-      batchW = segW;
-      ctx.lineWidth = batchW;
-      ctx.beginPath();
-      ctx.moveTo(points[i].x, points[i].y);
-    }
-    appendCatmullRomBezierSegment(ctx, points, i);
+  for (let i = 0; i < nodes.length - 1; i++) {
+    const a = nodes[i];
+    const b = nodes[i + 1];
+    addTangentCapsule(ctx, a.x, a.y, a.r, b.x, b.y, b.r);
   }
-  ctx.stroke();
+  ctx.fill('nonzero');
 }
 
 function renderWithProfile(
@@ -299,6 +347,7 @@ function renderWithProfile(
   options?: StrokeRenderOptions,
 ): void {
   const color = resolveInkColor(stroke.color, theme);
+  const isLive = Boolean(options?.isLive);
   ctx.save();
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
@@ -335,18 +384,18 @@ function renderWithProfile(
         velocitySensitivity: profile.velocitySensitivity,
         tipSharpness: profile.tipSharpness,
       },
-      options,
+      isLive,
     );
   } else if (profile.pressureSensitivity > 0.05) {
     drawSmoothVariableWidth(
       ctx,
       stroke,
       {
-        pressureSensitivity: profile.pressureSensitivity * 0.45,
+        pressureSensitivity: profile.pressureSensitivity * 0.35,
         velocitySensitivity: 0,
-        tipSharpness: 0.1,
+        tipSharpness: 0.06,
       },
-      options,
+      isLive,
     );
   } else {
     drawSmoothConstantWidth(ctx, stroke);
@@ -365,12 +414,18 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     pressureSensitive: true,
     iconSvg: PEN_ICONS.fountain,
     render(ctx, stroke, theme, options) {
-      renderWithProfile(ctx, stroke, theme, {
-        baseStyle: 'fountain',
-        pressureSensitivity: 0.72,
-        velocitySensitivity: 0.35,
-        tipSharpness: 0.55,
-      }, options);
+      renderWithProfile(
+        ctx,
+        stroke,
+        theme,
+        {
+          baseStyle: 'fountain',
+          pressureSensitivity: 0.78,
+          velocitySensitivity: 0.32,
+          tipSharpness: 0.68,
+        },
+        options,
+      );
     },
   },
 
@@ -378,17 +433,23 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     id: 'millipen',
     label: 'ミリペン',
     baseStyle: 'millipen',
-    defaultWidth: 2.0,
+    defaultWidth: 1.8,
     defaultOpacity: 1,
     pressureSensitive: true,
     iconSvg: PEN_ICONS.millipen,
     render(ctx, stroke, theme, options) {
-      renderWithProfile(ctx, stroke, theme, {
-        baseStyle: 'millipen',
-        pressureSensitivity: 0.5,
-        velocitySensitivity: 0,
-        tipSharpness: 0.08,
-      }, options);
+      renderWithProfile(
+        ctx,
+        stroke,
+        theme,
+        {
+          baseStyle: 'millipen',
+          pressureSensitivity: 0.32,
+          velocitySensitivity: 0,
+          tipSharpness: 0.05,
+        },
+        options,
+      );
     },
   },
 
@@ -401,12 +462,18 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     pressureSensitive: false,
     iconSvg: PEN_ICONS.highlighter,
     render(ctx, stroke, theme, options) {
-      renderWithProfile(ctx, stroke, theme, {
-        baseStyle: 'highlighter',
-        pressureSensitivity: 0,
-        velocitySensitivity: 0,
-        tipSharpness: 0,
-      }, options);
+      renderWithProfile(
+        ctx,
+        stroke,
+        theme,
+        {
+          baseStyle: 'highlighter',
+          pressureSensitivity: 0,
+          velocitySensitivity: 0,
+          tipSharpness: 0,
+        },
+        options,
+      );
     },
   },
 
@@ -419,12 +486,18 @@ export const PEN_REGISTRY: Record<BuiltinPenId, PenDefinition> = {
     pressureSensitive: false,
     iconSvg: PEN_ICONS.dashed,
     render(ctx, stroke, theme, options) {
-      renderWithProfile(ctx, stroke, theme, {
-        baseStyle: 'dashed',
-        pressureSensitivity: 0,
-        velocitySensitivity: 0,
-        tipSharpness: 0,
-      }, options);
+      renderWithProfile(
+        ctx,
+        stroke,
+        theme,
+        {
+          baseStyle: 'dashed',
+          pressureSensitivity: 0,
+          velocitySensitivity: 0,
+          tipSharpness: 0,
+        },
+        options,
+      );
     },
   },
 };

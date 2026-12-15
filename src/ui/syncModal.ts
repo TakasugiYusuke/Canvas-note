@@ -4,6 +4,9 @@ import {
   importLocalBackupJson,
   type SyncStateSnapshot,
 } from '../sync/syncEngine';
+import { escapeHtml } from './domUtils';
+
+export type MessageTone = 'success' | 'error' | 'info';
 
 export interface SyncModalCallbacks {
   onClose: () => void;
@@ -12,15 +15,6 @@ export interface SyncModalCallbacks {
   onDisconnect: () => void;
   onToggleAutoSync: (enabled: boolean) => void;
   onBackupRestored: () => void;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function formatSyncTime(ms: number | null): string {
@@ -43,6 +37,14 @@ export class SyncModal {
   private isOpen = false;
   private snapshot: SyncStateSnapshot;
   private backupMessage = '';
+  private messageTone: MessageTone = 'info';
+
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (!this.isOpen || event.key !== 'Escape') return;
+    event.stopPropagation();
+    this.callbacks.onClose();
+    if (this.isOpen) this.close();
+  };
 
   constructor(
     hostEl: HTMLElement,
@@ -56,15 +58,28 @@ export class SyncModal {
 
   public open(snapshot: SyncStateSnapshot): void {
     this.isOpen = true;
+    document.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keydown', this.handleKeyDown);
     this.snapshot = snapshot;
-    this.backupMessage = '';
+    this.setBackupMessage('', 'info');
     this.render();
   }
 
   public close(): void {
     this.isOpen = false;
+    document.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keydown', this.handleKeyDown);
     this.hostEl.classList.add('hidden');
     this.hostEl.innerHTML = '';
+  }
+
+  public destroy(): void {
+    this.close();
+  }
+
+  private setBackupMessage(message: string, tone: MessageTone): void {
+    this.backupMessage = message;
+    this.messageTone = tone;
   }
 
   public updateSnapshot(snapshot: SyncStateSnapshot): void {
@@ -104,10 +119,20 @@ export class SyncModal {
                   ? '準備完了（未連携）'
                   : '初回セットアップが必要';
 
+    const backupMessageClass =
+      this.messageTone === 'error'
+        ? 'text-rose-600'
+        : this.messageTone === 'success'
+          ? 'text-emerald-700'
+          : '';
+    const backupMessageStyle =
+      this.messageTone === 'info' ? ' style="color: var(--cn-text-muted, #64748b);"' : '';
+
     this.hostEl.innerHTML = `
       <div class="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4" data-sync-backdrop>
         <div
-          class="cn-popover w-full max-w-md max-h-[90dvh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden text-slate-900"
+          class="cn-popover w-full max-w-md max-h-[90dvh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
+          style="background-color: var(--cn-surface-solid, #ffffff); border-color: var(--cn-border, #e2e8f0); color: var(--cn-text, #0f172a);"
           role="dialog"
           aria-modal="true"
           aria-label="Googleドライブ同期・バックアップ"
@@ -302,7 +327,7 @@ export class SyncModal {
               </div>
               ${
                 this.backupMessage
-                  ? `<div class="text-xs text-emerald-700">${escapeHtml(this.backupMessage)}</div>`
+                  ? `<div class="text-xs ${backupMessageClass}"${backupMessageStyle}>${escapeHtml(this.backupMessage)}</div>`
                   : ''
               }
             </div>
@@ -340,14 +365,16 @@ export class SyncModal {
     copyOriginBtn?.addEventListener('click', () => {
       const origin = copyOriginBtn.dataset.copyOrigin || '';
       if (!origin) return;
-      void navigator.clipboard
-        ?.writeText(origin)
+      const copyPromise = navigator.clipboard
+        ? navigator.clipboard.writeText(origin)
+        : Promise.reject(new Error('Clipboard API is unavailable'));
+      void copyPromise
         .then(() => {
-          this.backupMessage = `URL (${origin}) をコピーしました`;
+          this.setBackupMessage(`URL (${origin}) をコピーしました`, 'success');
           this.render();
         })
         .catch(() => {
-          this.backupMessage = 'URLを手動でコピーしてください';
+          this.setBackupMessage('URLを手動でコピーしてください', 'error');
           this.render();
         });
     });
@@ -359,25 +386,34 @@ export class SyncModal {
       if (!input) return;
       const val = input.value.trim();
       if (val && !val.endsWith('.apps.googleusercontent.com')) {
-        this.backupMessage =
-          'クライアントIDは「xxxx.apps.googleusercontent.com」の形式で入力してください';
+        this.setBackupMessage(
+          'クライアントIDは「xxxx.apps.googleusercontent.com」の形式で入力してください',
+          'error',
+        );
         this.render();
         return;
       }
       setCustomGoogleClientId(val);
-      this.backupMessage = val
-        ? 'クライアントIDを保存しました。上のボタンから連携できます。'
-        : 'クライアントIDをクリアしました';
+      this.setBackupMessage(
+        val
+          ? 'クライアントIDを保存しました。上のボタンから連携できます。'
+          : 'クライアントIDをクリアしました',
+        val ? 'success' : 'info',
+      );
       this.render();
     });
 
     el.querySelector('[data-export-backup]')?.addEventListener('click', () => {
       void exportLocalBackupJson()
         .then(() => {
-          this.backupMessage = 'バックアップJSONを書き出しました';
+          this.setBackupMessage('バックアップJSONを書き出しました', 'success');
           this.render();
         })
-        .catch(() => alert('バックアップの書き出しに失敗しました'));
+        .catch(() => {
+          this.setBackupMessage('バックアップの書き出しに失敗しました', 'error');
+          alert('バックアップの書き出しに失敗しました');
+          this.render();
+        });
     });
 
     const importInput = el.querySelector<HTMLInputElement>('[data-import-backup]');
@@ -387,12 +423,18 @@ export class SyncModal {
       if (!file) return;
       void importLocalBackupJson(file)
         .then((res) => {
-          this.backupMessage = `復元完了: ノート ${res.notebooksRestored}冊 / フォルダ ${res.foldersRestored}件`;
+          this.setBackupMessage(
+            `復元完了: ノート ${res.notebooksRestored}冊 / フォルダ ${res.foldersRestored}件`,
+            'success',
+          );
           this.callbacks.onBackupRestored();
           this.render();
         })
         .catch((err) => {
-          alert(err instanceof Error ? err.message : 'バックアップの復元に失敗しました');
+          const message = err instanceof Error ? err.message : 'バックアップの復元に失敗しました';
+          this.setBackupMessage(message, 'error');
+          alert(message);
+          this.render();
         });
     });
   }

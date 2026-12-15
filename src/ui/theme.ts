@@ -195,3 +195,19 @@ export function applyThemeVars(target: HTMLElement, theme: BackgroundTheme): voi
     themeMeta.content = tokens.uiSurfaceSolid;
   }
 }
+
+/** index.html のデフォルト theme-color（白テーマの uiSurfaceSolid と一致） */
+export const DEFAULT_THEME_COLOR = '#ffffff';
+
+/**
+ * applyThemeVars() が適用したルート背景色・theme-color メタデータを
+ * デフォルトのライト／ホーム表示へリセットする。
+ */
+export function resetThemeVars(): void {
+  document.documentElement.style.backgroundColor = '';
+  document.body.style.backgroundColor = '';
+  const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.content = DEFAULT_THEME_COLOR;
+  }
+}

@@ -4,6 +4,8 @@
  * - オフライン時は外部スクリプトを読み込まず、ローカル専用モードを妨げない
  */
 
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from '../storage/localPrefs';
+
 const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const STORAGE_CLIENT_ID_KEY = 'canvasnote:googleClientId';
@@ -41,47 +43,32 @@ declare global {
 let gisLoadPromise: Promise<void> | null = null;
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
+const inFlightTokenRequests = new Map<string, Promise<string>>();
 
 /** 環境変数またはローカル設定から Google OAuth クライアントIDを取得する */
 export function getGoogleClientId(): string {
-  try {
-    const custom = localStorage.getItem(STORAGE_CLIENT_ID_KEY)?.trim();
-    if (custom) return custom;
-  } catch {
-    // ignore
-  }
+  const custom = safeStorageGet(STORAGE_CLIENT_ID_KEY)?.trim();
+  if (custom) return custom;
   const envVal = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim();
   return envVal || '';
 }
 
 export function setCustomGoogleClientId(clientId: string): void {
-  try {
-    const trimmed = clientId.trim();
-    if (trimmed) {
-      localStorage.setItem(STORAGE_CLIENT_ID_KEY, trimmed);
-    } else {
-      localStorage.removeItem(STORAGE_CLIENT_ID_KEY);
-    }
-  } catch {
-    // ignore
+  const trimmed = clientId.trim();
+  if (trimmed) {
+    safeStorageSet(STORAGE_CLIENT_ID_KEY, trimmed);
+  } else {
+    safeStorageRemove(STORAGE_CLIENT_ID_KEY);
   }
 }
 
 export function isDriveLinkedFlag(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_LINKED_KEY) === 'true';
-  } catch {
-    return false;
-  }
+  return safeStorageGet(STORAGE_LINKED_KEY) === 'true';
 }
 
 export function setDriveLinkedFlag(linked: boolean): void {
-  try {
-    if (linked) localStorage.setItem(STORAGE_LINKED_KEY, 'true');
-    else localStorage.removeItem(STORAGE_LINKED_KEY);
-  } catch {
-    // ignore
-  }
+  if (linked) safeStorageSet(STORAGE_LINKED_KEY, 'true');
+  else safeStorageRemove(STORAGE_LINKED_KEY);
 }
 
 export function hasValidAccessToken(): boolean {
@@ -106,8 +93,15 @@ function ensureGisScriptLoaded(): Promise<void> {
       `script[src="${GIS_SCRIPT_URL}"]`,
     );
     if (existing) {
+      if (window.google?.accounts?.oauth2) {
+        resolve();
+        return;
+      }
       existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Google認証スクリプトの読み込みに失敗しました')), {
+      existing.addEventListener('error', () => {
+        gisLoadPromise = null;
+        reject(new Error('Google認証スクリプトの読み込みに失敗しました'));
+      }, {
         once: true,
       });
       return;
@@ -132,8 +126,37 @@ function ensureGisScriptLoaded(): Promise<void> {
  * アクセストークンを取得する。
  * - `interactive: false` の場合はサイレント取得（起動時・バックグラウンド自動同期向け）
  * - `interactive: true` の場合は必要に応じてGoogleログイン/同意ポップアップを表示
+ * - 同一の対話モードに対する並行呼び出しは単一フライト化し、OAuthポップアップの多重起動を防ぐ
  */
-export async function acquireAccessToken(options?: {
+export function acquireAccessToken(options?: {
+  interactive?: boolean;
+  forceConsent?: boolean;
+}): Promise<string> {
+  if (!options?.forceConsent && hasValidAccessToken() && cachedAccessToken) {
+    return Promise.resolve(cachedAccessToken);
+  }
+  const key = `${Boolean(options?.interactive)}:${Boolean(options?.forceConsent)}`;
+  const existing = inFlightTokenRequests.get(key);
+  if (existing) return existing;
+
+  const promise = acquireAccessTokenInternal(options);
+  inFlightTokenRequests.set(key, promise);
+  promise.then(
+    () => {
+      if (inFlightTokenRequests.get(key) === promise) {
+        inFlightTokenRequests.delete(key);
+      }
+    },
+    () => {
+      if (inFlightTokenRequests.get(key) === promise) {
+        inFlightTokenRequests.delete(key);
+      }
+    },
+  );
+  return promise;
+}
+
+async function acquireAccessTokenInternal(options?: {
   interactive?: boolean;
   forceConsent?: boolean;
 }): Promise<string> {
@@ -189,6 +212,7 @@ export function signOutGoogleDrive(): void {
   const token = cachedAccessToken;
   cachedAccessToken = null;
   tokenExpiresAt = 0;
+  inFlightTokenRequests.clear();
   setDriveLinkedFlag(false);
 
   if (token && window.google?.accounts?.oauth2) {

@@ -1,4 +1,5 @@
 import type { CoverPattern, NotebookCover } from '../types/note';
+import { escapeHtml, sanitizeCssColor, sanitizeImageDataUrl } from './domUtils';
 
 /** ノート表紙カラープリセット（8色） */
 export const COVER_COLORS = [
@@ -30,15 +31,6 @@ export const COVER_PATTERNS: { id: CoverPattern; label: string }[] = [
   { id: 'minimal', label: '枠' },
 ];
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 /**
  * ノート表紙プレビューHTMLを生成（Goodnotes風の背表紙＋表紙デザイン／カスタム画像対応）
  */
@@ -47,11 +39,12 @@ export function renderCoverPreviewHtml(
   title: string,
   pageCount: number,
 ): string {
-  if (cover.imageDataUrl) {
+  const safeImageDataUrl = sanitizeImageDataUrl(cover.imageDataUrl);
+  if (safeImageDataUrl) {
     return `
       <div class="absolute inset-0 bg-slate-900">
         <img
-          src="${cover.imageDataUrl}"
+          src="${escapeHtml(safeImageDataUrl)}"
           alt=""
           class="absolute inset-0 w-full h-full object-cover"
         />
@@ -93,8 +86,9 @@ export function renderCoverPreviewHtml(
           </div>
         `;
 
+  const safeColor = sanitizeCssColor(cover.color);
   return `
-    <div class="absolute inset-0" style="background-color: ${cover.color}; ${gridOverlay}">
+    <div class="absolute inset-0" style="background-color: ${escapeHtml(safeColor)}; ${gridOverlay}">
       <!-- 背表紙ライン -->
       <div class="absolute inset-y-0 left-0 w-3 bg-black/20 border-r border-white/15"></div>
       ${innerDesign}

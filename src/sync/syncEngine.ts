@@ -1,20 +1,16 @@
 import {
   clearDeletedItem,
-  deleteFolderRaw,
   deleteNotebookRaw,
   deleteSyncMeta,
-  listAllFolders,
   listAllNotebooks,
   listDeletedItems,
   listSyncMeta,
-  putFolderRaw,
   putNotebookRaw,
   putSyncMeta,
 } from '../storage/db';
+import { safeStorageGet, safeStorageSet } from '../storage/localPrefs';
 import {
   generateId,
-  NOTE_SCHEMA_VERSION,
-  type Folder,
   type Notebook,
   type SyncMetaRecord,
 } from '../types/note';
@@ -26,6 +22,7 @@ import {
   upsertJsonFile,
   type DriveFileMeta,
 } from './driveApi';
+import { FOLDERS_FILE_NAME, syncFolders } from './folderSync';
 import {
   acquireAccessToken,
   hasValidAccessToken,
@@ -33,8 +30,9 @@ import {
   signOutGoogleDrive,
 } from './googleAuth';
 
+export { exportLocalBackupJson, importLocalBackupJson, type LocalBackupPayload } from '../io/backup';
+
 const NOTEBOOK_FILE_SUFFIX = '.canvasnote.json';
-const FOLDERS_FILE_NAME = 'folders.json';
 const STORAGE_AUTO_SYNC_KEY = 'canvasnote:autoSyncEnabled';
 const STORAGE_LAST_SYNC_KEY = 'canvasnote:lastSyncAt';
 
@@ -67,40 +65,16 @@ export interface SyncStateSnapshot {
   lastError: string | null;
 }
 
-interface RemoteFoldersPayload {
-  schemaVersion: number;
-  updatedAt: number;
-  folders: Folder[];
-  deletedFolders: { id: string; deletedAt: number }[];
-}
-
-export interface LocalBackupPayload {
-  app: 'CanvasNote';
-  schemaVersion: number;
-  exportedAt: number;
-  folders: Folder[];
-  notebooks: Notebook[];
-}
-
 function loadAutoSyncEnabled(): boolean {
-  try {
-    const raw = localStorage.getItem(STORAGE_AUTO_SYNC_KEY);
-    if (raw === 'false') return false;
-  } catch {
-    // ignore
-  }
+  if (safeStorageGet(STORAGE_AUTO_SYNC_KEY) === 'false') return false;
   return true;
 }
 
 function loadLastSyncAt(): number | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_LAST_SYNC_KEY);
-    if (raw) {
-      const n = Number(raw);
-      if (Number.isFinite(n) && n > 0) return n;
-    }
-  } catch {
-    // ignore
+  const raw = safeStorageGet(STORAGE_LAST_SYNC_KEY);
+  if (raw) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
   }
   return null;
 }
@@ -132,7 +106,10 @@ export class SyncEngine {
   private lastError: string | null = null;
 
   private isSyncing = false;
-  private hasDirtyChanges = false;
+  private dirtyGeneration = 0;
+  private syncedGeneration = 0;
+  private pendingSyncInteractive: boolean | null = null;
+  private pendingSyncForceConsent = false;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(callbacks: {
@@ -157,6 +134,8 @@ export class SyncEngine {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.pendingSyncInteractive = null;
+    this.pendingSyncForceConsent = false;
     window.removeEventListener('online', this.handleOnline);
     window.removeEventListener('offline', this.handleOffline);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -175,11 +154,7 @@ export class SyncEngine {
 
   public setAutoSyncEnabled(enabled: boolean): void {
     this.autoSyncEnabled = enabled;
-    try {
-      localStorage.setItem(STORAGE_AUTO_SYNC_KEY, String(enabled));
-    } catch {
-      // ignore
-    }
+    safeStorageSet(STORAGE_AUTO_SYNC_KEY, String(enabled));
     if (!enabled && this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -189,7 +164,7 @@ export class SyncEngine {
 
   /** ローカル編集が発生したことを通知し、省電力デバウンス自動同期を予約する */
   public notifyLocalChange(): void {
-    this.hasDirtyChanges = true;
+    this.dirtyGeneration++;
     if (!this.autoSyncEnabled || !isDriveLinkedFlag() || !navigator.onLine) {
       return;
     }
@@ -198,7 +173,11 @@ export class SyncEngine {
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      if (this.hasDirtyChanges && this.autoSyncEnabled && isDriveLinkedFlag()) {
+      if (
+        this.dirtyGeneration > this.syncedGeneration &&
+        this.autoSyncEnabled &&
+        isDriveLinkedFlag()
+      ) {
         void this.syncNow({ interactive: false });
       }
     }, AUTO_SYNC_DEBOUNCE_MS);
@@ -206,7 +185,12 @@ export class SyncEngine {
 
   /** ホーム画面へ戻ったタイミングなど、区切りの良い時点で未同期変更があれば即座に同期 */
   public flushIfDirty(): void {
-    if (!this.hasDirtyChanges || !this.autoSyncEnabled || !isDriveLinkedFlag() || !navigator.onLine) {
+    if (
+      this.dirtyGeneration <= this.syncedGeneration ||
+      !this.autoSyncEnabled ||
+      !isDriveLinkedFlag() ||
+      !navigator.onLine
+    ) {
       return;
     }
     if (this.debounceTimer !== null) {
@@ -227,6 +211,8 @@ export class SyncEngine {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.pendingSyncInteractive = null;
+    this.pendingSyncForceConsent = false;
     signOutGoogleDrive();
     this.status = navigator.onLine ? 'disconnected' : 'offline';
     this.lastError = null;
@@ -238,7 +224,14 @@ export class SyncEngine {
     interactive?: boolean;
     forceConsent?: boolean;
   }): Promise<SyncSummary | null> {
-    if (this.isSyncing) return null;
+    if (this.isSyncing) {
+      // 同期中の要求は捨てず、完了後の追従同期として記録する
+      this.pendingSyncInteractive =
+        Boolean(options?.interactive) || Boolean(this.pendingSyncInteractive);
+      this.pendingSyncForceConsent =
+        Boolean(options?.forceConsent) || this.pendingSyncForceConsent;
+      return null;
+    }
 
     if (!navigator.onLine) {
       this.status = 'offline';
@@ -255,6 +248,8 @@ export class SyncEngine {
     this.status = 'syncing';
     this.lastError = null;
     this.emitState();
+
+    const startDirtyGeneration = this.dirtyGeneration;
 
     try {
       const token = await acquireAccessToken({
@@ -278,7 +273,7 @@ export class SyncEngine {
 
       // 1. フォルダ一覧の双方向マージ同期
       const foldersFile = remoteFiles.find((f) => f.name === FOLDERS_FILE_NAME);
-      const folderResult = await this.syncFolders(token, folderId, foldersFile);
+      const folderResult = await syncFolders(token, folderId, foldersFile);
       if (folderResult.mutatedLocal) localDataMutated = true;
       if (folderResult.uploaded) summary.uploaded++;
 
@@ -321,22 +316,7 @@ export class SyncEngine {
             localDataMutated = true;
           } else {
             // 新規作成または未同期編集あり → Drive へアップロード
-            const uploaded = await upsertJsonFile(token, {
-              folderId,
-              fileName: `${localNb.id}${NOTEBOOK_FILE_SUFFIX}`,
-              content: localNb,
-              appProperties: {
-                notebookId: localNb.id,
-                localUpdatedAt: String(localNb.updatedAt),
-              },
-            });
-            await putSyncMeta({
-              id: localNb.id,
-              kind: 'notebook',
-              driveFileId: uploaded.id,
-              lastSyncedUpdatedAt: localNb.updatedAt,
-              lastSyncedAt: Date.now(),
-            });
+            await this.uploadNotebook(token, folderId, localNb);
             summary.uploaded++;
           }
           continue;
@@ -353,16 +333,8 @@ export class SyncEngine {
             summary.deletedRemote++;
           } else {
             // 他端末で新規作成されたノート → ダウンロード
-            const downloaded = await downloadJsonFile<Notebook>(token, remoteMeta.id);
-            await putNotebookRaw(downloaded);
+            await this.downloadNotebook(token, remoteMeta);
             await clearDeletedItem(nbId);
-            await putSyncMeta({
-              id: downloaded.id,
-              kind: 'notebook',
-              driveFileId: remoteMeta.id,
-              lastSyncedUpdatedAt: downloaded.updatedAt,
-              lastSyncedAt: Date.now(),
-            });
             summary.downloaded++;
             localDataMutated = true;
           }
@@ -393,38 +365,14 @@ export class SyncEngine {
 
           if (localChanged && !remoteChanged) {
             // ローカルのみ更新 → アップロード
-            const uploaded = await upsertJsonFile(token, {
-              folderId,
-              existingFileId: remoteMeta.id,
-              fileName: `${localNb.id}${NOTEBOOK_FILE_SUFFIX}`,
-              content: localNb,
-              appProperties: {
-                notebookId: localNb.id,
-                localUpdatedAt: String(localNb.updatedAt),
-              },
-            });
-            await putSyncMeta({
-              id: localNb.id,
-              kind: 'notebook',
-              driveFileId: uploaded.id,
-              lastSyncedUpdatedAt: localNb.updatedAt,
-              lastSyncedAt: Date.now(),
-            });
+            await this.uploadNotebook(token, folderId, localNb, remoteMeta.id);
             summary.uploaded++;
             continue;
           }
 
           if (!localChanged && remoteChanged) {
             // リモートのみ更新 → ダウンロード
-            const downloaded = await downloadJsonFile<Notebook>(token, remoteMeta.id);
-            await putNotebookRaw(downloaded);
-            await putSyncMeta({
-              id: downloaded.id,
-              kind: 'notebook',
-              driveFileId: remoteMeta.id,
-              lastSyncedUpdatedAt: downloaded.updatedAt,
-              lastSyncedAt: Date.now(),
-            });
+            await this.downloadNotebook(token, remoteMeta);
             summary.downloaded++;
             localDataMutated = true;
             continue;
@@ -457,43 +405,25 @@ export class SyncEngine {
           };
 
           // 1. 勝者を保存＆同期
-          await putNotebookRaw(winner);
-          const winnerUploaded = await upsertJsonFile(token, {
-            folderId,
-            existingFileId: remoteMeta.id,
-            fileName: `${winner.id}${NOTEBOOK_FILE_SUFFIX}`,
-            content: winner,
-            appProperties: {
-              notebookId: winner.id,
-              localUpdatedAt: String(winner.updatedAt),
-            },
-          });
-          await putSyncMeta({
-            id: winner.id,
-            kind: 'notebook',
-            driveFileId: winnerUploaded.id,
-            lastSyncedUpdatedAt: winner.updatedAt,
-            lastSyncedAt: Date.now(),
-          });
+          if (localWins) {
+            await putNotebookRaw(winner);
+            await this.uploadNotebook(token, folderId, winner, remoteMeta.id);
+          } else {
+            // リモートが勝者の場合は既に Drive 上にあるため再アップロードせず、
+            // ローカル保存と同期メタ更新のみ行う
+            await putNotebookRaw(winner);
+            await putSyncMeta({
+              id: winner.id,
+              kind: 'notebook',
+              driveFileId: remoteMeta.id,
+              lastSyncedUpdatedAt: winner.updatedAt,
+              lastSyncedAt: Date.now(),
+            });
+          }
 
           // 2. 競合コピーをローカル＆Driveに保存
           await putNotebookRaw(conflictCopy);
-          const copyUploaded = await upsertJsonFile(token, {
-            folderId,
-            fileName: `${conflictCopy.id}${NOTEBOOK_FILE_SUFFIX}`,
-            content: conflictCopy,
-            appProperties: {
-              notebookId: conflictCopy.id,
-              localUpdatedAt: String(conflictCopy.updatedAt),
-            },
-          });
-          await putSyncMeta({
-            id: conflictCopy.id,
-            kind: 'notebook',
-            driveFileId: copyUploaded.id,
-            lastSyncedUpdatedAt: conflictCopy.updatedAt,
-            lastSyncedAt: Date.now(),
-          });
+          await this.uploadNotebook(token, folderId, conflictCopy);
 
           summary.conflictsCreated++;
           summary.uploaded++;
@@ -501,15 +431,12 @@ export class SyncEngine {
         }
       }
 
-      this.hasDirtyChanges = false;
+      // 同期開始後に行われた編集は dirty のまま残し、次回同期で取りこぼさない
+      this.syncedGeneration = startDirtyGeneration;
       this.lastSyncAt = summary.syncedAt;
       this.lastSummary = summary;
       this.status = 'synced';
-      try {
-        localStorage.setItem(STORAGE_LAST_SYNC_KEY, String(summary.syncedAt));
-      } catch {
-        // ignore
-      }
+      safeStorageSet(STORAGE_LAST_SYNC_KEY, String(summary.syncedAt));
 
       if (localDataMutated) {
         this.onDataChanged();
@@ -530,106 +457,58 @@ export class SyncEngine {
       return null;
     } finally {
       this.isSyncing = false;
+      if (this.pendingSyncInteractive !== null) {
+        const interactive = this.pendingSyncInteractive;
+        const forceConsent = this.pendingSyncForceConsent;
+        this.pendingSyncInteractive = null;
+        this.pendingSyncForceConsent = false;
+        void this.syncNow({ interactive, forceConsent });
+      }
     }
   }
 
-  private async syncFolders(
+  /** ノートを Drive へアップロードし、同期メタを更新する */
+  private async uploadNotebook(
     token: string,
-    driveFolderId: string,
-    remoteFile?: DriveFileMeta,
-  ): Promise<{ mutatedLocal: boolean; uploaded: boolean }> {
-    const [localFolders, deletedList] = await Promise.all([
-      listAllFolders(),
-      listDeletedItems(),
-    ]);
-    const localDeletedFolders = new Map<string, number>(
-      deletedList.filter((d) => d.kind === 'folder').map((d) => [d.id, d.deletedAt]),
-    );
+    folderId: string,
+    notebook: Notebook,
+    existingFileId?: string,
+  ): Promise<DriveFileMeta> {
+    const uploaded = await upsertJsonFile(token, {
+      folderId,
+      existingFileId,
+      fileName: `${notebook.id}${NOTEBOOK_FILE_SUFFIX}`,
+      content: notebook,
+      appProperties: {
+        notebookId: notebook.id,
+        localUpdatedAt: String(notebook.updatedAt),
+      },
+    });
+    await putSyncMeta({
+      id: notebook.id,
+      kind: 'notebook',
+      driveFileId: uploaded.id,
+      lastSyncedUpdatedAt: notebook.updatedAt,
+      lastSyncedAt: Date.now(),
+    });
+    return uploaded;
+  }
 
-    const remotePayload: RemoteFoldersPayload = remoteFile
-      ? await downloadJsonFile<RemoteFoldersPayload>(token, remoteFile.id).catch(() => ({
-          schemaVersion: NOTE_SCHEMA_VERSION,
-          updatedAt: 0,
-          folders: [],
-          deletedFolders: [],
-        }))
-      : {
-          schemaVersion: NOTE_SCHEMA_VERSION,
-          updatedAt: 0,
-          folders: [],
-          deletedFolders: [],
-        };
-
-    const remoteDeletedMap = new Map<string, number>(
-      (remotePayload.deletedFolders ?? []).map((d) => [d.id, d.deletedAt]),
-    );
-    const mergedDeleted = new Map<string, number>(localDeletedFolders);
-    for (const [id, ts] of remoteDeletedMap) {
-      const existing = mergedDeleted.get(id) ?? 0;
-      if (ts > existing) mergedDeleted.set(id, ts);
-    }
-
-    const localMap = new Map<string, Folder>(localFolders.map((f) => [f.id, f]));
-    const remoteMap = new Map<string, Folder>(
-      (remotePayload.folders ?? []).map((f) => [f.id, f]),
-    );
-
-    const mergedFolders: Folder[] = [];
-    const allIds = new Set<string>([...localMap.keys(), ...remoteMap.keys()]);
-    let mutatedLocal = false;
-
-    for (const id of allIds) {
-      const l = localMap.get(id);
-      const r = remoteMap.get(id);
-      const delAt = mergedDeleted.get(id) ?? 0;
-
-      const latest =
-        l && r ? (l.updatedAt >= r.updatedAt ? l : r) : (l ?? r)!;
-
-      if (delAt >= latest.updatedAt) {
-        if (l) {
-          await deleteFolderRaw(id);
-          mutatedLocal = true;
-        }
-        continue;
-      }
-
-      mergedFolders.push(latest);
-      if (!l || latest.updatedAt > l.updatedAt) {
-        await putFolderRaw(latest);
-        mutatedLocal = true;
-      }
-    }
-
-    const nextPayload: RemoteFoldersPayload = {
-      schemaVersion: NOTE_SCHEMA_VERSION,
-      updatedAt: Date.now(),
-      folders: mergedFolders,
-      deletedFolders: [...mergedDeleted.entries()].map(([id, deletedAt]) => ({
-        id,
-        deletedAt,
-      })),
-    };
-
-    const needsUpload =
-      !remoteFile ||
-      JSON.stringify(remotePayload.folders) !== JSON.stringify(nextPayload.folders) ||
-      JSON.stringify(remotePayload.deletedFolders ?? []) !==
-        JSON.stringify(nextPayload.deletedFolders);
-
-    if (needsUpload) {
-      await upsertJsonFile(token, {
-        folderId: driveFolderId,
-        existingFileId: remoteFile?.id,
-        fileName: FOLDERS_FILE_NAME,
-        content: nextPayload,
-        appProperties: {
-          localUpdatedAt: String(nextPayload.updatedAt),
-        },
-      });
-    }
-
-    return { mutatedLocal, uploaded: needsUpload };
+  /** ノートを Drive からダウンロードし、ローカル保存と同期メタ更新を行う */
+  private async downloadNotebook(
+    token: string,
+    remoteMeta: DriveFileMeta,
+  ): Promise<Notebook> {
+    const downloaded = await downloadJsonFile<Notebook>(token, remoteMeta.id);
+    await putNotebookRaw(downloaded);
+    await putSyncMeta({
+      id: downloaded.id,
+      kind: 'notebook',
+      driveFileId: remoteMeta.id,
+      lastSyncedUpdatedAt: downloaded.updatedAt,
+      lastSyncedAt: Date.now(),
+    });
+    return downloaded;
   }
 
   private readonly handleOnline = (): void => {
@@ -656,63 +535,4 @@ export class SyncEngine {
   private emitState(): void {
     this.onStateChange(this.getSnapshot());
   }
-}
-
-/** ローカル全データを1つのバックアップJSONファイルとしてダウンロードする（オフライン保険機能） */
-export async function exportLocalBackupJson(): Promise<void> {
-  const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
-  const payload: LocalBackupPayload = {
-    app: 'CanvasNote',
-    schemaVersion: NOTE_SCHEMA_VERSION,
-    exportedAt: Date.now(),
-    folders,
-    notebooks,
-  };
-  const json = JSON.stringify(payload);
-  const blob = new Blob([json], { type: 'application/json' });
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  const fileName = `CanvasNote-backup-${y}${m}${d}.json`;
-
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-}
-
-/** バックアップJSONファイルからノート・フォルダを復元（マージ）する */
-export async function importLocalBackupJson(
-  file: File,
-): Promise<{ notebooksRestored: number; foldersRestored: number }> {
-  const text = await file.text();
-  const parsed = JSON.parse(text) as Partial<LocalBackupPayload>;
-  if (parsed.app !== 'CanvasNote' || !Array.isArray(parsed.notebooks)) {
-    throw new Error('CanvasNote のバックアップファイルではありません');
-  }
-
-  let foldersRestored = 0;
-  if (Array.isArray(parsed.folders)) {
-    for (const f of parsed.folders) {
-      if (f && typeof f.id === 'string' && typeof f.name === 'string') {
-        await putFolderRaw(f);
-        foldersRestored++;
-      }
-    }
-  }
-
-  let notebooksRestored = 0;
-  for (const nb of parsed.notebooks) {
-    if (nb && typeof nb.id === 'string' && Array.isArray(nb.pages)) {
-      await putNotebookRaw(nb);
-      notebooksRestored++;
-    }
-  }
-
-  return { notebooksRestored, foldersRestored };
 }

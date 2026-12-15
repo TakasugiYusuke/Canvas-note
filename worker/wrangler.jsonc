@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "canvas-note-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-18",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC_ROOM",
+        "class_name": "SyncRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SyncRoom"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://takasugiyusuke.github.io,http://localhost:5173,http://127.0.0.1:5173"
+  }
+}

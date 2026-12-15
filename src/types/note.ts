@@ -247,11 +247,17 @@ export function generateId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
+/** 標準の方眼・罫線間隔（96dpi で 5mm 相当: 18.9px → 19px、一般的なB5方眼ノート準拠） */
+export const DEFAULT_GRID_SIZE = 19;
+
+/** 旧デフォルトの方眼間隔（既存ノートの自動移行判定用） */
+export const LEGACY_DEFAULT_GRID_SIZE = 32;
+
 export function createDefaultBackground(): BackgroundSettings {
   return {
     theme: 'white',
     pattern: 'grid',
-    gridSize: 32,
+    gridSize: DEFAULT_GRID_SIZE,
   };
 }
 

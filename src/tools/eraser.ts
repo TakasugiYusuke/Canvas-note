@@ -30,6 +30,86 @@ function distSqPointToSegment(px: number, py: number, ax: number, ay: number, bx
   return dx * dx + dy * dy;
 }
 
+/** 方向（外積）の符号。共線判定用にイプシロン付きで扱う。 */
+function segmentOrientation(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+): number {
+  const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  if (cross > 1e-12) return 1;
+  if (cross < -1e-12) return -1;
+  return 0;
+}
+
+/** 点 P が線分 AB 上（共線かつ範囲内）にあるか */
+function pointOnSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): boolean {
+  return (
+    px >= Math.min(ax, bx) - 1e-9 &&
+    px <= Math.max(ax, bx) + 1e-9 &&
+    py >= Math.min(ay, by) - 1e-9 &&
+    py <= Math.max(ay, by) + 1e-9
+  );
+}
+
+/** 2線分 AB と CD が交差しているか（共線・端点接触を含む） */
+function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const o1 = segmentOrientation(ax, ay, bx, by, cx, cy);
+  const o2 = segmentOrientation(ax, ay, bx, by, dx, dy);
+  const o3 = segmentOrientation(cx, cy, dx, dy, ax, ay);
+  const o4 = segmentOrientation(cx, cy, dx, dy, bx, by);
+
+  if (o1 !== o2 && o3 !== o4) return true;
+  if (o1 === 0 && pointOnSegment(cx, cy, ax, ay, bx, by)) return true;
+  if (o2 === 0 && pointOnSegment(dx, dy, ax, ay, bx, by)) return true;
+  if (o3 === 0 && pointOnSegment(ax, ay, cx, cy, dx, dy)) return true;
+  if (o4 === 0 && pointOnSegment(bx, by, cx, cy, dx, dy)) return true;
+  return false;
+}
+
+/**
+ * 線分 AB と CD の最小距離の二乗。
+ * 交差していれば 0、そうでなければ端点から相手線分への距離の最小値。
+ * これにより長い直線セグメントの途中を小さな消しゴムが横切るケースを取りこぼさない。
+ */
+function distSqSegmentToSegment(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): number {
+  if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+  return Math.min(
+    distSqPointToSegment(ax, ay, cx, cy, dx, dy),
+    distSqPointToSegment(bx, by, cx, cy, dx, dy),
+    distSqPointToSegment(cx, cy, ax, ay, bx, by),
+    distSqPointToSegment(dx, dy, ax, ay, bx, by),
+  );
+}
+
 /**
  * 長いセグメントを細かく分割して、直線の途中でも綺麗に部分消去できるようにする。
  */
@@ -43,7 +123,8 @@ function resampleStrokePoints(points: StrokePoint[], maxStep: number): StrokePoi
     const curr = points[i];
     const dist = Math.hypot(curr.x - prev.x, curr.y - prev.y);
     if (dist > step) {
-      const subdivisions = Math.min(64, Math.ceil(dist / step));
+      // 上限は残しつつ、長い直線セグメントでも消しゴム半径より粗にならないよう引き上げる
+      const subdivisions = Math.min(512, Math.ceil(dist / step));
       for (let k = 1; k < subdivisions; k++) {
         const t = k / subdivisions;
         out.push({
@@ -102,21 +183,18 @@ export function eraseSegmentFromStrokes(
     }
 
     // まず粗く交差チェック（本当に当たるストロークだけリサンプリング）
+    // セグメント同士の最短距離で判定する。頂点/中点のみのチェックだと、
+    // 小さな消しゴムが長い直線セグメントの中央を横切るケースを取りこぼす。
     let mayHit = false;
-    for (let i = 0; i < stroke.points.length; i++) {
+    for (let i = 1; i < stroke.points.length; i++) {
+      const prev = stroke.points[i - 1];
       const p = stroke.points[i];
-      if (distSqPointToSegment(p.x, p.y, from.x, from.y, to.x, to.y) <= effectiveRadiusSq * 1.4) {
+      if (
+        distSqSegmentToSegment(prev.x, prev.y, p.x, p.y, from.x, from.y, to.x, to.y) <=
+        effectiveRadiusSq
+      ) {
         mayHit = true;
         break;
-      }
-      if (i > 0) {
-        const prev = stroke.points[i - 1];
-        const midX = (prev.x + p.x) * 0.5;
-        const midY = (prev.y + p.y) * 0.5;
-        if (distSqPointToSegment(midX, midY, from.x, from.y, to.x, to.y) <= effectiveRadiusSq * 4) {
-          mayHit = true;
-          break;
-        }
       }
     }
 
@@ -218,7 +296,14 @@ export class PixelEraserSession {
       }
     });
 
-    const added = finalStrokes.filter((s) => !initialIds.has(s.id));
+    const added: Stroke[] = [];
+    const addedIndices: number[] = [];
+    finalStrokes.forEach((s, index) => {
+      if (!initialIds.has(s.id)) {
+        added.push(s);
+        addedIndices.push(index);
+      }
+    });
 
     if (removed.length === 0 && added.length === 0) {
       return null;
@@ -228,6 +313,7 @@ export class PixelEraserSession {
       type: 'replace',
       removed,
       added,
+      addedIndices,
     };
   }
 
