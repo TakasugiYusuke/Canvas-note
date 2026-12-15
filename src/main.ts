@@ -107,6 +107,9 @@ const syncModal = new SyncModal(syncModalHost, syncEngine.getSnapshot(), {
   },
 });
 
+/** 画面遷移（一覧⇔別ノート）をまたいでホストのリアルタイム共有を維持する共通クライアント */
+const sharedRealtimeClient = new RealtimeClient();
+
 const realtimeJoinModal = new RealtimeModal(realtimeModalHost, {
   onJoin: (roomCode) => joinRealtimeRoom(roomCode),
 });
@@ -118,19 +121,22 @@ function openJoinRealtimeModal(initialCode?: string): void {
 /** ゲスト参加フロー：存在・空き枠を確認し、一時ノートでキャンバスを開く（保存は昇格操作まで行わない）。 */
 async function joinRealtimeRoom(rawCode: string): Promise<void> {
   const code = normalizeRoomCode(rawCode);
-  const client = new RealtimeClient();
-  const status = await client.checkRoom(code);
+  const prevState = sharedRealtimeClient.getState();
+  if (prevState.status !== 'idle' && prevState.status !== 'disconnected') {
+    sharedRealtimeClient.disconnect();
+  }
+  const status = await sharedRealtimeClient.checkRoom(code);
   if (!status.exists) throw new Error('共有コードが見つかりませんでした。');
   if (!status.joinable) throw new Error('この共有は定員に達しています。');
 
   // スナップショット受信まで CanvasView を即時表示するための最小限のプレースホルダ
   const placeholderNotebook = createEmptyNotebook({ title: '共有ノート', mode: 'infinite' });
   try {
-    await client.connectAsGuest(code);
-    client.send({ type: 'request_snapshot' });
-    openCanvas(placeholderNotebook, { isEphemeral: true, realtimeClient: client });
+    await sharedRealtimeClient.connectAsGuest(code);
+    sharedRealtimeClient.send({ type: 'request_snapshot' });
+    openCanvas(placeholderNotebook, { isEphemeral: true, realtimeClient: sharedRealtimeClient });
   } catch (error) {
-    client.disconnect();
+    sharedRealtimeClient.disconnect();
     throw error;
   }
 }
@@ -182,6 +188,10 @@ async function openHome(): Promise<void> {
   if (generation !== navGeneration) return;
   // ノート編集からホームへ戻った区切りで未同期差分を省電力送信
   syncEngine.flushIfDirty();
+  // ゲスト参加中に一覧へ戻る場合は一時セッションを切断する（ホスト共有は別ノート切替のため維持）
+  if (sharedRealtimeClient.getState().role === 'guest') {
+    sharedRealtimeClient.disconnect();
+  }
   unmountCurrentView();
 
   const [notebooks, folders] = await Promise.all([listAllNotebooks(), listAllFolders()]);
@@ -264,7 +274,7 @@ function openCanvas(
     },
     {
       isEphemeral,
-      realtimeClient: options?.realtimeClient,
+      realtimeClient: options?.realtimeClient ?? sharedRealtimeClient,
       onSaveEphemeral: isEphemeral
         ? async (updated) => {
             await saveNotebook(updated);

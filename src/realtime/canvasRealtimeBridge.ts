@@ -43,6 +43,14 @@ export class CanvasRealtimeBridge {
     this.client.onMessage = (message) => { this.prevCallbacks.onMessage?.(message); if (!this.destroyed) this.handleMessage(message); };
     this.client.onError = (message) => { this.prevCallbacks.onError?.(message); if (!this.destroyed) this.host.showToast(message); };
     this.client.onRoomClosed = (reason) => { this.prevCallbacks.onRoomClosed?.(reason); };
+    // ホスト共有中に別ノートへ切り替えた直後、CanvasView の初期化完了を待って新ノートを同期する
+    if (this.status === 'connected' && this.role === 'host' && this.peerConnected) {
+      queueMicrotask(() => {
+        if (!this.destroyed && this.status === 'connected' && this.role === 'host' && this.peerConnected) {
+          this.sendSnapshotAndCamera();
+        }
+      });
+    }
   }
 
   public getConnectionState(): CanvasRealtimeConnectionState {
@@ -112,7 +120,7 @@ export class CanvasRealtimeBridge {
 
   public destroy(): void {
     this.destroyed = true;
-    this.client.disconnect();
+    // 画面遷移（一覧へ戻る等）で共有を切らないよう、ここでは disconnect せずコールバックのみ復元する
     this.client.onStatusChange = this.prevCallbacks.onStatusChange;
     this.client.onPeerStatusChange = this.prevCallbacks.onPeerStatusChange;
     this.client.onMessage = this.prevCallbacks.onMessage;
